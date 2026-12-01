@@ -85,6 +85,7 @@ struct WatchLaterView: View {
             }
         }
         .navigationTitle("稍后再看")
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .searchableWhen(!isPushed, text: $searchText, prompt: "搜索稍后再看")
@@ -161,6 +162,7 @@ struct WatchLaterView: View {
             }
         }
         .listStyle(.plain)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .navigationDestination(for: GalleryInfo.self) { gallery in
             GalleryDetailView(gallery: gallery)
         }

@@ -124,6 +124,7 @@ struct HistoryView: View {
             .zIndex(10)
         }
             .navigationTitle("历史")
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             .searchableWhen(!isPushed, text: $searchText, prompt: "搜索历史")
@@ -209,6 +210,7 @@ struct HistoryView: View {
             }
         }
         .listStyle(.plain)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .navigationDestination(for: GalleryInfo.self) { gallery in
             GalleryDetailView(gallery: gallery)
         }

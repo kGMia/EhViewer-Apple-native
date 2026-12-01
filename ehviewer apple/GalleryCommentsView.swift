@@ -32,7 +32,16 @@ struct GalleryCommentsView: View {
     @State private var linkedGallery: GalleryInfo?
     @State private var translationText = ""
     @State private var showsTranslation = false
+    @State private var dockedKeyboardHeight: CGFloat = 0
     @Environment(\.responsiveLayout) private var responsiveLayout
+
+    private var isPadDevice: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad || responsiveLayout.horizontalSizeClass == .regular
+        #else
+        false
+        #endif
+    }
 
     private var horizontalContentInset: CGFloat {
         responsiveLayout.horizontalSizeClass == .regular
@@ -77,7 +86,9 @@ struct GalleryCommentsView: View {
             }
             .padding(.horizontal, horizontalContentInset)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .navigationTitle("评论 (\(vm.comments.count)\(vm.hasMore ? "+" : ""))")
+        .centeredSecondaryNavigationTitle()
         .navigationDestination(item: $linkedGallery) { gallery in
             GalleryDetailView(gallery: gallery)
         }
@@ -96,8 +107,19 @@ struct GalleryCommentsView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             commentComposer
                 .padding(.horizontal, 12 + horizontalContentInset)
-                .padding(.bottom, 10)
+                .padding(.bottom, 10 + (isPadDevice ? dockedKeyboardHeight : 0))
         }
+        #if os(iOS)
+        .ignoresSafeArea(isPadDevice ? .keyboard : [], edges: .bottom)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
+            guard isPadDevice else { return }
+            updateDockedKeyboardHeight(from: notification)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            guard isPadDevice else { return }
+            dockedKeyboardHeight = 0
+        }
+        #endif
         .alert("评论操作失败", isPresented: Binding(
             get: { vm.errorMessage != nil },
             set: { if !$0 { vm.errorMessage = nil } }
@@ -110,82 +132,90 @@ struct GalleryCommentsView: View {
 
     @ViewBuilder
     private var commentComposer: some View {
-        HStack(spacing: 8) {
-            if let onClose {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 38, height: 38)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .help("关闭")
-            }
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    if vm.isSignedIn {
+                        TextField("撰写评论（支持 BBCode）", text: $commentText, axis: .vertical)
+                            .textFieldStyle(.plain)
+                            .lineLimit(1...3)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 38)
 
-            if vm.isSignedIn {
-                TextField("撰写评论（支持 BBCode）", text: $commentText, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...3)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 38)
-
-                Button {
-                    let submittedText = commentText
-                    Task {
-                        if let updated = await vm.postComment(
-                            submittedText,
-                            gid: gid,
-                            token: token
-                        ) {
-                            commentText = ""
-                            await onCommentsChange?(updated)
+                        Button {
+                            let submittedText = commentText
+                            Task {
+                                if let updated = await vm.postComment(
+                                    submittedText,
+                                    gid: gid,
+                                    token: token
+                                ) {
+                                    commentText = ""
+                                    await onCommentsChange?(updated)
+                                }
+                            }
+                        } label: {
+                            if vm.isPostingComment {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    #if os(iOS)
+                                    .frame(width: 38, height: 38)
+                                    #else
+                                    .frame(width: 70, height: 38)
+                                    #endif
+                            } else {
+                                #if os(iOS)
+                                Image(systemName: "paperplane.fill")
+                                    .frame(width: 38, height: 38)
+                                    .accessibilityLabel("发表评论")
+                                #else
+                                Label("发表评论", systemImage: "paperplane.fill")
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 38)
+                                #endif
+                            }
                         }
-                    }
-                } label: {
-                    if vm.isPostingComment {
-                        ProgressView()
-                            .controlSize(.small)
-                            #if os(iOS)
-                            .frame(width: 38, height: 38)
-                            #else
-                            .frame(width: 70, height: 38)
-                            #endif
-                    } else {
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.white)
                         #if os(iOS)
-                        Image(systemName: "paperplane.fill")
-                            .frame(width: 38, height: 38)
-                            .accessibilityLabel("发表评论")
+                        .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .circle)
+                        .frame(width: 38, height: 38)
                         #else
-                        Label("发表评论", systemImage: "paperplane.fill")
-                            .padding(.horizontal, 12)
-                            .frame(height: 38)
+                        .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .capsule)
+                        .frame(height: 38)
                         #endif
+                        .disabled(
+                            vm.isPostingComment
+                                || commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    } else {
+                        Label("登录后可发表评论", systemImage: "person.crop.circle.badge.exclamationmark")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                     }
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.white)
-                #if os(iOS)
-                .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .circle)
-                .frame(width: 38, height: 38)
-                #else
-                .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .capsule)
-                .frame(height: 38)
-                #endif
-                .disabled(
-                    vm.isPostingComment
-                        || commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-            } else {
-                Label("登录后可发表评论", systemImage: "person.crop.circle.badge.exclamationmark")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(5)
+                .glassEffect(.regular, in: .capsule)
+                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                    .keyboardShortcut(.cancelAction)
+                    .help("关闭")
+                    .accessibilityLabel("关闭")
+                }
             }
         }
-        .padding(7)
-        .glassEffect(.regular, in: .capsule)
-        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
     }
     
     // MARK: - 单条评论
@@ -313,6 +343,31 @@ struct GalleryCommentsView: View {
         }
         .padding()
     }
+
+    #if os(iOS)
+    /// 仅在 iPad 使用底部停靠键盘时抬升输入框；悬浮键盘（宽度明显小于窗口或未贴底）
+    /// 返回 0，避免悬浮键盘出现或拖动时评论输入框跳动。
+    private func updateDockedKeyboardHeight(from notification: Notification) {
+        guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              let windowScene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let window = windowScene.keyWindow ?? windowScene.windows.first else {
+            dockedKeyboardHeight = 0
+            return
+        }
+        let windowBounds = window.bounds
+        let frameInWindow = window.convert(endFrame, from: nil)
+        let isFloatingKeyboard = frameInWindow.width < windowBounds.width - 40
+            || frameInWindow.maxY < windowBounds.height - 20
+        if isFloatingKeyboard {
+            dockedKeyboardHeight = 0
+        } else {
+            let overlap = max(0, windowBounds.maxY - frameInWindow.minY - window.safeAreaInsets.bottom)
+            dockedKeyboardHeight = overlap
+        }
+    }
+    #endif
 
     private func copyComment(_ text: String) {
         #if os(iOS)

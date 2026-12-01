@@ -111,9 +111,39 @@ public actor SpiderDen {
         return total
     }
 
-    public static func clearReadCache() {
-        guard let cache = readCache else { return }
-        cache.removeAll()
+    /// 串行清理阅读磁盘缓存并向上抛出首个删除错误，避免静默失败；
+    /// 即使阅读器尚未初始化缓存对象，也会直接清理 `Caches/spider_image` 目录。
+    public static func clearReadCache() throws {
+        if let cache = readCache {
+            try cache.removeAll()
+            return
+        }
+        try _readCacheLock.withLock {
+            if let cache = _readCache {
+                try cache.removeAll()
+                return
+            }
+            guard let directory = FileManager.default.urls(
+                for: .cachesDirectory,
+                in: .userDomainMask
+            ).first?.appendingPathComponent("spider_image"),
+                  FileManager.default.fileExists(atPath: directory.path) else {
+                return
+            }
+            let files = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil
+            )
+            var firstError: Error?
+            for file in files {
+                do {
+                    try FileManager.default.removeItem(at: file)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+            }
+            if let firstError { throw firstError }
+        }
     }
 
     public init(galleryInfo: GalleryInfo) {
@@ -554,17 +584,23 @@ final class SimpleDiskCache: @unchecked Sendable {
         }
     }
 
-    func removeAll() {
-        queue.sync {
-            guard let files = try? FileManager.default.contentsOfDirectory(
+    func removeAll() throws {
+        try queue.sync {
+            defer { trimToSize() }
+            guard FileManager.default.fileExists(atPath: directory.path) else { return }
+            let files = try FileManager.default.contentsOfDirectory(
                 at: directory,
                 includingPropertiesForKeys: nil
-            ) else { return }
+            )
+            var firstError: Error?
             for file in files {
-                try? FileManager.default.removeItem(at: file)
+                do {
+                    try FileManager.default.removeItem(at: file)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
             }
-            // Recount in case an individual removal failed.
-            trimToSize()
+            if let firstError { throw firstError }
         }
     }
 

@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-1.0.0-brightgreen" alt="Version"/>
-  <img src="https://img.shields.io/badge/platform-iOS%2027.0%2B%20%7C%20iPadOS%2027.0%2B%20%7C%20macOS%2027.0%2B-blue" alt="Platform"/>
+  <img src="https://img.shields.io/badge/platform-iOS%2026.0%2B%20%7C%20iPadOS%2026.0%2B%20%7C%20macOS%2026.0%2B-blue" alt="Platform"/>
   <img src="https://img.shields.io/badge/swift-6.0-orange" alt="Swift 6.0"/>
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License"/>
 </p>
@@ -21,7 +21,7 @@ EhViewer Apple Native 是适用于 iPhone、iPad 和 Mac 的 [E-Hentai](https://
 
 ### 原生体验
 
-- SwiftUI 响应式导航，自动适配 iPhone 单栏、iPad 分栏与 macOS 窗口
+- SwiftUI 响应式导航，自动适配 iPhone 单栏、iPhone Duo 折叠／展开与半开形态、iPad 竖屏单栏／横屏分栏及 macOS 窗口
 - Liquid Glass 风格的悬浮搜索、工具栏、阅读控件与紧凑画廊页头
 - 列表和瀑布流两种浏览方式，支持标签、上传者、历史与保存的搜索
 - 简体中文、繁体中文（台湾）和英文（美国）本地化
@@ -30,7 +30,8 @@ EhViewer Apple Native 是适用于 iPhone、iPad 和 Mac 的 [E-Hentai](https://
 ### 阅读与媒体
 
 - 横向翻页、从右到左、从左到右和纵向连续阅读
-- 单页／双页、首页单独显示、缩放、翻页动画、手势与键盘控制
+- 单页／双页、首页单独显示、缩放、翻页动画，支持触控跟手翻页、macOS 触控板手势与键盘控制
+- 适配 iPhone Duo 侧边垂直控制栏与半开桌面控制区
 - 原图加载、保存、拷贝、图片文字识别与系统翻译
 - 动图显示、阅读进度、主题色进度条及图片氛围背景
 - 内存与有界磁盘缓存；已下载画廊使用本地文件快速读取
@@ -48,6 +49,7 @@ EhViewer Apple Native 是适用于 iPhone、iPad 和 Mac 的 [E-Hentai](https://
 - Swift 6 并发隔离与主线程负载优化
 - 登录凭据由系统钥匙串保存，Cookie 容器仅保留会话副本
 - 图片请求合并、后台降采样、预览精灵图共享解码与内存压力响应
+- 启动首帧、长按菜单与详情滚动路径优化，折叠／旋转及 macOS 窗口缩放期间保持状态稳定
 - 阅读预取按设备、网络状态和阅读方向调整
 - 网络请求使用系统 TLS、代理与 VPN，并提供受控的连接回退
 
@@ -81,10 +83,10 @@ EhViewer-Apple/
 
 | 项目 | 最低版本 |
 |------|---------|
-| Xcode | 27.0+ |
+| Xcode | 27.2+ |
 | Swift | 6.0 |
-| iOS / iPadOS | 27.0+ |
-| macOS | 27.0+ |
+| iOS / iPadOS | 26.0+（面向 27 / 27.2 适配） |
+| macOS | 26.0+（面向 27 / 27.2 适配） |
 
 ## 🚀 快速开始
 
@@ -235,6 +237,8 @@ git log --oneline HEAD..upstream/main
 由于本 Fork 已对导航、阅读器和数据流进行较大调整，建议逐项审查或选择性移植上游提交，不建议直接强制覆盖当前分支。
 
 2026-09-22 已审查上游至 `76c62c5`：新增的 iOS 18 最低版本调整不适用于本项目的 OS 27 API；AltStore 清单修正涉及本项目未使用的发布脚本。本轮无适用代码需要移植。
+
+2026-12-01 已审查上游至 `v1.3.8` / `7069934`：已选择性移植下载调度波次重试、批量暂停/恢复状态限定、阅读器磁盘缓存串行清理与失败上报、纵向阅读双击/双指缩放与一屏键盘滚动、以及详情页长标签宽度防溢出；跳过 iOS 18 降级、AltStore 订阅源与上游导航重做。
 
 ## 🤝 参与贡献
 

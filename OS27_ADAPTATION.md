@@ -1,12 +1,18 @@
-# OS 27 适配记录
+# OS 27 / 27.2 适配记录
 
-日期：2026-09-16。
+日期：2026-09-16（2026-12-01 更新：统一 Swift 6.0、最低部署版本调整为 26.0 并深入 OS 27.2 适配）。
 
 ## 基线
 
-- 本机 macOS 27.0，Xcode 27.0（27A266a），iOS/iPadOS/macOS SDK 27.0。
-- 保留用户已有的 Xcode 工程升级和主应用最低版本 27.0 设置；将 Live Activity 扩展及 iOS/macOS 测试目标最低版本对齐。
-- 主工程仍为 Swift 5 语言模式，本轮没有进行全项目 Swift 6 迁移。
+- 本机 macOS 27.x，面向 iOS / iPadOS / macOS 27.0 与 27.2 SDK 开发，最低部署版本统一设定为 **26.0**（主应用、Live Activity 扩展、测试目标及全部 6 个本地 Swift Package）。
+- 主工程、扩展、测试目标及全部本地 Swift Package 已统一为 **Swift 6.0** 语言模式（保留 `SWIFT_APPROACHABLE_CONCURRENCY = YES` 与 `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`）。
+- OS 27.0+ / 27.2+ API 均通过 `#available` 守卫在 OS 26.0 上安全回退：
+  - `systemPrefersReducedResourceUsage`（OS 27.0+）→ 通过 `observeReducedResourceUsage(_:)` 在 OS 26 回退至 `ProcessInfo.isLowPowerModeEnabled` 通知。
+  - `BGTaskScheduler.submitTaskRequest(_:)`（iOS 27.0+）→ 在 iOS 26 回退至 `BGTaskScheduler.submit(_:)`。
+  - `toolbarTitleAlignment(.center)`（iOS 27.2+）→ 通过 `centeredSecondaryNavigationTitle()` 覆盖所有二级内联标题页与辅助表单。
+  - `presentationPlacement(.trailing)`（OS 27.0+）→ 通过 `adaptiveTrailingSheetPlacement()` 为阅读器设置与高级搜索表单提供大屏侧边停靠。
+  - `dismissalConfirmationDialog`（iOS 27.0+ / macOS 26+）→ 通过 `adaptiveDismissalConfirmation` 保护新增标签表单的未提交输入。
+  - 预览跳页控件通过 `PreviewPagingSurfaceModifier` 显式响应 `accessibilityReduceTransparency`，修复 macOS 下不跟随系统透明度设置的问题。
 
 ## 已调整
 

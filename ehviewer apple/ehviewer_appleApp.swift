@@ -43,6 +43,9 @@ struct EhViewerApp: App {
         WindowGroup(id: "main") {
             RootView()
                 .modifier(AppAccentTintModifier(accent: settings.accentColor))
+                #if os(macOS)
+                .frame(minWidth: 560, minHeight: 500)
+                #endif
         }
         .environment(\.locale, settings.appLanguage.locale)
         #if os(macOS)
@@ -50,6 +53,7 @@ struct EhViewerApp: App {
         // AppKit autosave name races scene placement and conflates windows.
         .restorationBehavior(.automatic)
         .defaultSize(width: 1100, height: 750)
+        .windowResizability(.contentMinSize)
         #endif
         .commands {
             SidebarCommands()
@@ -69,18 +73,21 @@ struct EhViewerApp: App {
 
         #if os(macOS)
         WindowGroup("阅读器", for: ReaderWindowRoute.self) { $route in
-            if let route {
-                ImageReaderView(
-                    gid: route.gid,
-                    token: route.token,
-                    pages: route.pages,
-                    previewSet: route.previewSet,
-                    initialPage: route.initialPage
-                )
-                .modifier(AppAccentTintModifier(accent: settings.accentColor))
-            } else {
-                ContentUnavailableView("无法打开阅读器", systemImage: "book.closed")
+            Group {
+                if let route {
+                    ImageReaderView(
+                        gid: route.gid,
+                        token: route.token,
+                        pages: route.pages,
+                        previewSet: route.previewSet,
+                        initialPage: route.initialPage
+                    )
+                    .modifier(AppAccentTintModifier(accent: settings.accentColor))
+                } else {
+                    ContentUnavailableView("无法打开阅读器", systemImage: "book.closed")
+                }
             }
+            .frame(minWidth: 520, minHeight: 420)
         }
         .environment(\.locale, settings.appLanguage.locale)
         .defaultSize(width: 1200, height: 820)

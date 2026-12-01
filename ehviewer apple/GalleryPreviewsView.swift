@@ -22,6 +22,7 @@ struct GalleryPreviewsView: View {
     let totalPages: Int
     let galleryPages: Int
     let initialPreviewSet: PreviewSet
+    var onClose: (() -> Void)? = nil
     
     @State private var vm = GalleryPreviewsViewModel()
     @State private var scrollAnchor: Int?
@@ -39,6 +40,7 @@ struct GalleryPreviewsView: View {
     @Environment(\.gallerySearchNavigationAction) private var gallerySearchNavigationAction
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     #if os(iOS)
     @State private var readerTarget: ReaderTarget? = nil
     #else
@@ -78,12 +80,20 @@ struct GalleryPreviewsView: View {
                 || AppSettings.shared.wideScreenListMode == 1) ? 28 : 8
     }
     
-    init(gid: Int64, token: String, totalPages: Int, galleryPages: Int, initialPreviewSet: PreviewSet) {
+    init(
+        gid: Int64,
+        token: String,
+        totalPages: Int,
+        galleryPages: Int,
+        initialPreviewSet: PreviewSet,
+        onClose: (() -> Void)? = nil
+    ) {
         self.gid = gid
         self.token = token
         self.totalPages = totalPages
         self.galleryPages = galleryPages
         self.initialPreviewSet = initialPreviewSet
+        self.onClose = onClose
     }
     
     var body: some View {
@@ -117,6 +127,7 @@ struct GalleryPreviewsView: View {
         // SwiftUI tracks the visible preview identity and its offset when
         // preceding previews are inserted; never scroll to the list's beginning.
         .scrollPosition(id: $scrollAnchor)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .onChange(of: scrollRequest) { _, target in
             guard let target else { return }
             // Explicit alignment also works when the target is already visible
@@ -145,6 +156,7 @@ struct GalleryPreviewsView: View {
         .scrollClipDisabled()
         #endif
         .navigationTitle("预览 (\(galleryPages)张)")
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
@@ -161,11 +173,34 @@ struct GalleryPreviewsView: View {
             pageNavigation.cancel()
             scrollRequest = nil
         }
-        // Keep paging chrome in the system bar layer, outside the scrolling
-        // content. This also reserves its real height at large text sizes.
-        .safeAreaBar(edge: .bottom, spacing: 0) {
-            pageControl
-                .padding(.vertical, 12)
+        // 预览页底部分页控件与弹窗关闭按钮均悬浮于内容之上，不使用实底栏。
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ZStack {
+                pageControl
+                if let onClose {
+                    HStack {
+                        Spacer()
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .modifier(PreviewPagingSurfaceModifier(
+                            shape: Circle(),
+                            reduceMotion: reduceMotion,
+                            reduceTransparency: reduceTransparency
+                        ))
+                        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                        .keyboardShortcut(.cancelAction)
+                        .help("关闭")
+                        .accessibilityLabel("关闭")
+                    }
+                    .padding(.horizontal, 12)
+                }
+            }
+            .padding(.bottom, 10)
         }
         .overlay {
             if vm.isJumping {
@@ -236,7 +271,11 @@ struct GalleryPreviewsView: View {
                     }
                     .padding(.horizontal, 16)
                     .frame(maxWidth: 290, minHeight: pageControlHeight)
-                    .glassEffect(.regular.interactive(!reduceMotion), in: .capsule)
+                    .modifier(PreviewPagingSurfaceModifier(
+                        shape: Capsule(),
+                        reduceMotion: reduceMotion,
+                        reduceTransparency: reduceTransparency
+                    ))
                     .glassEffectID("page", in: pagingGlass)
 
                     pagingButton("关闭", symbol: "xmark") {
@@ -263,7 +302,11 @@ struct GalleryPreviewsView: View {
                     // Size the complete surface once; glass button styles add
                     // their own insets outside an already-sized label.
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(!reduceMotion), in: .capsule)
+                    .modifier(PreviewPagingSurfaceModifier(
+                        shape: Capsule(),
+                        reduceMotion: reduceMotion,
+                        reduceTransparency: reduceTransparency
+                    ))
                     .glassEffectID("page", in: pagingGlass)
                     .accessibilityLabel("跳转到预览页")
                     .accessibilityValue("\(visiblePage + 1) / \(vm.pageCount)")
@@ -289,7 +332,11 @@ struct GalleryPreviewsView: View {
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(!reduceMotion), in: .circle)
+        .modifier(PreviewPagingSurfaceModifier(
+            shape: Circle(),
+            reduceMotion: reduceMotion,
+            reduceTransparency: reduceTransparency
+        ))
         .accessibilityLabel(Text(title))
         .help(Text(title))
     }
@@ -381,6 +428,38 @@ struct GalleryPreviewsView: View {
             previewSet: initialPreviewSet,
             page: preview.position
         )
+    }
+}
+
+/// 预览跳页控件的玻璃材质与降低透明度联动封装。
+/// 开启“降低透明度”时（尤其是 macOS）回退为高对比不透明控件底面，与系统透明度设置保持一致。
+private struct PreviewPagingSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let reduceMotion: Bool
+    let reduceTransparency: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        if reduceTransparency {
+            content
+                .background(Color(nsColor: .controlBackgroundColor), in: shape)
+                .overlay(shape.stroke(Color.primary.opacity(0.16), lineWidth: 1))
+                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+        } else {
+            content
+                .glassEffect(.regular.interactive(!reduceMotion), in: shape)
+        }
+        #else
+        if reduceTransparency {
+            content
+                .background(Color(.secondarySystemBackground), in: shape)
+                .overlay(shape.stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        } else {
+            content
+                .glassEffect(.regular.interactive(!reduceMotion), in: shape)
+        }
+        #endif
     }
 }
 
@@ -761,8 +840,8 @@ class GalleryPreviewsViewModel {
     @ObservationIgnored private var positionPages: [Int: Int] = [:]
     @ObservationIgnored private var requests: [Int: Task<(PreviewSet, Int), Error>] = [:]
 
-    init(loader: @escaping Loader = { try await EhAPI.shared.getPreviewSet(url: $0) }) {
-        self.loader = loader
+    init(loader: Loader? = nil) {
+        self.loader = loader ?? { try await EhAPI.shared.getPreviewSet(url: $0) }
     }
 
     var previousPage: Int? { lowerPage > 0 ? lowerPage - 1 : nil }

@@ -32,64 +32,127 @@ extension EnvironmentValues {
     }
 }
 
-/// Content-column search chrome for macOS. Keeping search in the content view
-/// avoids SwiftUI promoting `.searchable` into the window's trailing toolbar.
-/// Native Material supplies the translucent scroll-edge treatment.
+/// Content-column search chrome for macOS and wide layouts. Keeping search in
+/// the content view avoids SwiftUI promoting `.searchable` into the window's
+/// trailing toolbar while matching native Liquid Glass search-field metrics.
 struct ContentColumnSearchBar<Actions: View>: View {
     @Binding var text: String
     let prompt: String
     var isFloating = false
     @ViewBuilder let actions: () -> Actions
 
+    @FocusState private var isFocused: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var fieldHeight: CGFloat {
+        #if os(macOS)
+        36
+        #else
+        40
+        #endif
+    }
+
     @ViewBuilder
     var body: some View {
         if isFloating {
-            HStack(spacing: 8) {
-                searchField
-                    .frame(height: 40)
-                    .frame(maxWidth: .infinity)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-
-                actions()
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    searchFieldSurface
+                    actions()
+                }
             }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
         } else {
             HStack(spacing: 8) {
-                searchField
-                    .frame(height: 40)
-                    .frame(maxWidth: .infinity)
-                    .background(.regularMaterial, in: Capsule())
-
+                searchFieldSurface
                 actions()
             }
-                .padding(.horizontal, 12)
-                .frame(height: 48)
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .bottom) { Divider() }
+            .padding(.horizontal, 12)
+            .frame(height: 48)
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .bottom) { Divider() }
+        }
+    }
+
+    @ViewBuilder
+    private var searchFieldSurface: some View {
+        let base = searchField
+            .frame(height: fieldHeight)
+            .frame(maxWidth: .infinity)
+            .contentShape(Capsule())
+            .onTapGesture { isFocused = true }
+
+        if reduceTransparency {
+            #if os(macOS)
+            base
+                .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        isFocused ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.14),
+                        lineWidth: isFocused ? 1.5 : 0.75
+                    )
+                )
+            #else
+            base
+                .background(Color(.secondarySystemBackground), in: Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        isFocused ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.12),
+                        lineWidth: isFocused ? 1.5 : 0.75
+                    )
+                )
+            #endif
+        } else if isFloating {
+            base
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .overlay(
+                    Capsule().stroke(
+                        isFocused ? Color.accentColor.opacity(0.55) : Color.clear,
+                        lineWidth: 1.5
+                    )
+                )
+        } else {
+            base
+                .background(.regularMaterial, in: Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        isFocused ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08),
+                        lineWidth: isFocused ? 1.5 : 0.5
+                    )
+                )
         }
     }
 
     private var searchField: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
 
             TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
+                .focused($isFocused)
+                #if os(iOS)
+                .submitLabel(.search)
+                #endif
 
             if !text.isEmpty {
                 Button {
                     text = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .symbolRenderingMode(.hierarchical)
+                        .font(.system(size: 15))
                         .foregroundStyle(.secondary)
                         .frame(width: 24, height: 24)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("清除搜索")
+                .accessibilityLabel("清除搜索")
             }
         }
         .padding(.horizontal, 12)

@@ -61,6 +61,7 @@ struct LogExportView: View {
                 }
             }
             .navigationTitle("诊断日志")
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

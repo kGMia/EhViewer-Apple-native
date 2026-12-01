@@ -26,6 +26,8 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于连接同一局域网内的代理或网络服务以加载画廊内容。</string>
 	<key>NSUserActivityTypes</key>
 	<array>
 		<string>kgmia.ehviewer-apple.view-gallery</string>

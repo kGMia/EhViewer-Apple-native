@@ -65,11 +65,39 @@ struct GalleryActionMenu: ViewModifier {
             Label("复制链接", systemImage: "doc.on.doc")
         }
         if let shareURL, !GalleryPreviewDiagnostics.omitShareLink {
-            ShareLink(item: shareURL, preview: SharePreview(title)) {
+            Button {
+                presentIOSShareSheet(url: shareURL)
+            } label: {
                 Label("分享", systemImage: "square.and.arrow.up")
             }
         }
     }
+
+    @MainActor
+    private func presentIOSShareSheet(url: URL) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                ?? scene.windows.first?.rootViewController else { return }
+        var topController = root
+        while let presented = topController.presentedViewController {
+            topController = presented
+        }
+        let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = topController.view
+            popover.sourceRect = CGRect(
+                x: topController.view.bounds.midX,
+                y: topController.view.bounds.midY,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        topController.present(activityVC, animated: true)
+    }
+
 }
 
 /// A larger horizontal card; no network work or source visibility changes.
@@ -157,7 +185,7 @@ struct GalleryWaterfallPreview: View {
 
 private struct GalleryPreviewMarquee: View {
     let title: String
-    @Environment(\.systemPrefersReducedResourceUsage) private var reducedResourceUsage
+    @State private var reducedResourceUsage = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .subheadline) private var lineHeight: CGFloat = 22
     @State private var textWidth: CGFloat = 0
@@ -187,6 +215,7 @@ private struct GalleryPreviewMarquee: View {
         .frame(height: lineHeight)
         .clipped()
         .accessibilityLabel(title)
+        .observeReducedResourceUsage($reducedResourceUsage)
         .onAppear { started = Date(); isVisible = true }
         .onDisappear { isVisible = false }
         .onChange(of: title) { _, _ in started = Date() }
@@ -251,9 +280,8 @@ struct NativeGalleryContextMenu: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject {
-        var configuration: Configuration? {
-            didSet { rebuildMenu() }
-        }
+        private static var symbolCache: [String: NSImage] = [:]
+        var configuration: Configuration?
         private var preparedMenu: NSMenu?
         private var preparedMenuKey: MenuKey?
 
@@ -314,7 +342,12 @@ struct NativeGalleryContextMenu: NSViewRepresentable {
             let item = NSMenuItem(title: title, action: #selector(performAction(_:)), keyEquivalent: "")
             item.target = self
             item.tag = actionIndex
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            if let cached = Self.symbolCache[symbol] {
+                item.image = cached
+            } else if let symbolImage = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+                Self.symbolCache[symbol] = symbolImage
+                item.image = symbolImage
+            }
             item.isEnabled = true
             return item
         }
@@ -346,8 +379,143 @@ struct NativeGalleryContextMenu: NSViewRepresentable {
         let copyLink: @MainActor @Sendable () -> Void
     }
 
+    @MainActor
+    private final class LongPressMonitor {
+        static let shared = LongPressMonitor()
+
+        private let views = NSHashTable<RightClickView>.weakObjects()
+        private var monitor: Any?
+        private var pendingTimer: Timer?
+        private var pressStartLocationInWindow: NSPoint = .zero
+        private var pressStartScreenLocation: NSPoint = .zero
+        private weak var activeView: RightClickView?
+        private var didTriggerLongPress = false
+
+        func register(_ view: RightClickView) {
+            views.add(view)
+            installMonitorIfNeeded()
+        }
+
+        func unregister(_ view: RightClickView) {
+            views.remove(view)
+            if activeView === view {
+                cancelPending()
+            }
+            if views.allObjects.isEmpty, let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private func installMonitorIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+            ) { [weak self] event in
+                let shouldSwallow = MainActor.assumeIsolated {
+                    self?.handle(event) ?? false
+                }
+                return shouldSwallow ? nil : event
+            }
+        }
+
+        private func handle(_ event: NSEvent) -> Bool {
+            switch event.type {
+            case .leftMouseDown:
+                cancelPending()
+                didTriggerLongPress = false
+                let blockingModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+                guard event.clickCount == 1,
+                      event.modifierFlags.intersection(blockingModifiers).isEmpty,
+                      let window = event.window,
+                      let targetView = targetView(at: event.locationInWindow, in: window) else {
+                    return false
+                }
+                pressStartLocationInWindow = event.locationInWindow
+                pressStartScreenLocation = NSEvent.mouseLocation
+                activeView = targetView
+
+                // NSTableView (SwiftUI List) runs a modal .eventTracking RunLoop
+                // during mouseDown. Scheduling on .common ensures the long-press
+                // timer fires while the finger or mouse button is still held down.
+                let timer = Timer(timeInterval: 0.45, repeats: false) { [weak self, weak targetView] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let targetView, self.activeView === targetView else { return }
+                        let currentScreen = NSEvent.mouseLocation
+                        let moved = hypot(
+                            currentScreen.x - self.pressStartScreenLocation.x,
+                            currentScreen.y - self.pressStartScreenLocation.y
+                        )
+                        guard moved <= 14 else {
+                            self.cancelPending()
+                            return
+                        }
+                        let localPoint = targetView.convert(self.pressStartLocationInWindow, from: nil)
+                        guard targetView.bounds.contains(localPoint),
+                              let menu = targetView.coordinator?.menu() else { return }
+                        self.didTriggerLongPress = true
+                        self.cancelPending()
+                        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                        menu.popUp(positioning: nil, at: localPoint, in: targetView)
+                    }
+                }
+                pendingTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+                return false
+
+            case .leftMouseDragged:
+                guard pendingTimer != nil else { return false }
+                let dx = event.locationInWindow.x - pressStartLocationInWindow.x
+                let dy = event.locationInWindow.y - pressStartLocationInWindow.y
+                if hypot(dx, dy) > 12 {
+                    cancelPending()
+                }
+                return false
+
+            case .leftMouseUp:
+                let shouldSwallow = didTriggerLongPress
+                cancelPending()
+                didTriggerLongPress = false
+                return shouldSwallow
+
+            default:
+                return false
+            }
+        }
+
+        private func targetView(at locationInWindow: NSPoint, in window: NSWindow) -> RightClickView? {
+            var matched: RightClickView?
+            for view in views.allObjects {
+                guard view.window === window,
+                      !view.isHiddenOrHasHiddenAncestor,
+                      view.bounds.width > 0,
+                      view.bounds.height > 0 else { continue }
+                let localPoint = view.convert(locationInWindow, from: nil)
+                if view.bounds.contains(localPoint) {
+                    matched = view
+                }
+            }
+            return matched
+        }
+
+        private func cancelPending() {
+            pendingTimer?.invalidate()
+            pendingTimer = nil
+            activeView = nil
+        }
+    }
+
     final class RightClickView: NSView {
         weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                LongPressMonitor.shared.register(self)
+            } else {
+                LongPressMonitor.shared.unregister(self)
+            }
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             guard let event = window?.currentEvent ?? NSApp.currentEvent,

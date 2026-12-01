@@ -78,6 +78,7 @@ struct FilterView: View {
         .listStyle(.insetGrouped)
         #endif
         .navigationTitle("标签过滤")
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -181,6 +182,7 @@ struct AddFilterSheet: View {
                 }
             }
             .navigationTitle("添加过滤器")
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

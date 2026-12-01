@@ -142,6 +142,7 @@ struct TopListView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 .refreshable {
                     await vm.load(forceRefresh: true)
                 }

@@ -415,6 +415,52 @@ public final class EhDatabase: Sendable {
         }
     }
 
+    /// 返回当前已存在的本地收藏 GID 集合，用于备份导入预览与防覆盖去重。
+    public func existingLocalFavoriteGIDs() throws -> Set<Int64> {
+        try dbQueue.read { db in
+            let gids = try Int64.fetchAll(db, sql: "SELECT gid FROM localFavorite")
+            return Set(gids)
+        }
+    }
+
+    /// 返回当前已存在的阅读历史 GID 集合，用于备份导入预览与防覆盖去重。
+    public func existingHistoryGIDs() throws -> Set<Int64> {
+        try dbQueue.read { db in
+            let gids = try Int64.fetchAll(db, sql: "SELECT gid FROM history")
+            return Set(gids)
+        }
+    }
+
+    /// 单向导入本地收藏：仅写入尚不存在的 GID，绝不覆盖已有记录。
+    public func importLocalFavoritesIgnoringExisting(_ records: [LocalFavoriteRecord]) throws -> Int {
+        guard !records.isEmpty else { return 0 }
+        return try dbQueue.write { db in
+            let existing = Set(try Int64.fetchAll(db, sql: "SELECT gid FROM localFavorite"))
+            var seen = existing
+            var inserted = 0
+            for record in records where seen.insert(record.gid).inserted {
+                try record.insert(db)
+                inserted += 1
+            }
+            return inserted
+        }
+    }
+
+    /// 单向导入阅读历史：仅写入尚不存在的 GID，绝不覆盖已有记录。
+    public func importHistoryIgnoringExisting(_ records: [HistoryRecord]) throws -> Int {
+        guard !records.isEmpty else { return 0 }
+        return try dbQueue.write { db in
+            let existing = Set(try Int64.fetchAll(db, sql: "SELECT gid FROM history"))
+            var seen = existing
+            var inserted = 0
+            for record in records where seen.insert(record.gid).inserted {
+                try record.insert(db)
+                inserted += 1
+            }
+            return inserted
+        }
+    }
+
     // MARK: - 云收藏元数据索引
 
     public func saveFavoriteMetadataPage(_ records: [FavoriteMetadataRecord]) throws {

@@ -490,6 +490,14 @@ class ReaderViewModel {
         synchronizePagePosition(anchoredPage)
     }
 
+    /// Resizing can re-anchor a spread without changing the logical page.
+    /// Adapted from upstream 65002be; preserve its secondary page as well.
+    func pageTurnTarget(forSpreadID id: Int?) -> Int? {
+        guard let id, spreads.indices.contains(id) else { return nil }
+        let spread = spreads[id]
+        return spread.pages.contains(currentPage) ? nil : spread.primaryPage
+    }
+
     /// 计算 spreads 数组。可让封面(page 0)独占，或从第一页开始两两配对。
     func computeSpreads() {
         guard totalPages > 0 else { spreads = []; return }

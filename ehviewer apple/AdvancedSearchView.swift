@@ -267,6 +267,7 @@ struct AdvancedSearchView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("搜索选项")
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

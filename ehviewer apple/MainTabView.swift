@@ -87,7 +87,14 @@ struct MainTabView: View {
     @State private var splitVisibility: NavigationSplitViewVisibility = .all
     @AppStorage("main.preferredSidebarWidth") private var sidebarColumnWidth = 180.0
     @AppStorage("main.preferredFeedWidth") private var feedColumnWidth = 520.0
-    @State private var preferredCompactColumn: NavigationSplitViewColumn = .content
+    private static var defaultCompactFeedColumn: NavigationSplitViewColumn {
+        #if os(iOS)
+        .sidebar
+        #else
+        .content
+        #endif
+    }
+    @State private var preferredCompactColumn: NavigationSplitViewColumn = MainTabView.defaultCompactFeedColumn
     @State private var preservesSelectionDuringTabChange = false
     @State private var searchReturnContext: SearchReturnContext?
     @State private var dedicatedSearchFocusRequest = 0
@@ -95,8 +102,12 @@ struct MainTabView: View {
     @State private var dedicatedSearchPresentationTask: Task<Void, Never>?
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var toolbarVerticalEdge: HorizontalEdge?
     #else
     @Environment(\.openWindow) private var openWindow
+    @State private var macUsesCompactNavigation = false
+    @State private var macLatestWindowWidth: CGFloat = 1200
+    @State private var macResizeTransitionTask: Task<Void, Never>?
     #endif
 
     private enum ContentRoute: Hashable {
@@ -229,17 +240,26 @@ struct MainTabView: View {
         Group {
             #if os(macOS)
             GeometryReader { geometry in
-                let usesCompactNavigation = !Self.forcesWideUITestNavigation
-                    && (geometry.size.width < 900 || Self.forcesCompactUITestNavigation)
                 Group {
-                    if usesCompactNavigation {
+                    if macUsesCompactNavigation {
                         compactMacView
                     } else {
                         adaptiveSplitView(isCompactWindow: false)
                     }
                 }
-                .onChange(of: usesCompactNavigation, initial: true) { _, isCompact in
-                    synchronizeNavigation(forCompactWindow: isCompact)
+                .onAppear {
+                    macLatestWindowWidth = geometry.size.width
+                    let initialCompact = !Self.forcesWideUITestNavigation
+                        && (geometry.size.width < 900 || Self.forcesCompactUITestNavigation)
+                    macUsesCompactNavigation = initialCompact
+                    synchronizeNavigation(forCompactWindow: initialCompact)
+                }
+                .onChange(of: geometry.size.width) { _, newWidth in
+                    macLatestWindowWidth = newWidth
+                    scheduleMacNavigationModeUpdate(forWidth: newWidth)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
+                    scheduleMacNavigationModeUpdate(forWidth: macLatestWindowWidth, immediate: true)
                 }
             }
             #else
@@ -248,29 +268,13 @@ struct MainTabView: View {
                     size: geometry.size,
                     horizontalSizeClass: horizontalSizeClass
                 )
-                let usesWideColumns = AppSettings.shared.wideScreenListMode == 0
-                    && horizontalSizeClass == .regular
-                    && geometry.size.width >= 820
-                    && geometry.size.width > geometry.size.height
-                Group {
-                    if usesWideColumns {
-                        iPadWideTabView
-                    } else {
-                        compactAdaptiveView
-                    }
-                }
-                .environment(\.responsiveLayout, layout)
-                .onChange(of: usesWideColumns, initial: true) { _, isWide in
-                    if !isWide {
-                        if Tab.accountTabs.contains(selectedTab) {
-                            // 这是同一页面在窄导航中的映射，不是用户切换栏目。
-                            // 保留正在显示的画廊详情，避免旋转时被清空。
-                            preservesSelectionDuringTabChange = true
-                            selectedMoreSection = selectedTab
-                        }
-                        selectedTab = Tab.bottomTabSafe(selectedTab)
-                    }
-                }
+                // 始终保持同一个静态 TabView 与原生 NavigationSplitView 宿主实例：
+                // 折叠/半开/展开与旋转时由 UISplitViewController 原生过渡，不再销毁重建
+                // NavigationStack 或动态增删 Tab，从根源消除详情页展开与阅读器旋转卡死，
+                // 同时原生适配 iPhone Duo 铰链分栏与安全区。
+                iOSAdaptiveTabView(containerSize: geometry.size)
+                    .observeToolbarVerticalEdge($toolbarVerticalEdge)
+                    .environment(\.responsiveLayout, layout)
             }
             // Keep the root layout's proposal independent from software-keyboard
             // avoidance. Otherwise focusing Search shortens GeometryReader and
@@ -320,9 +324,18 @@ struct MainTabView: View {
         .onChange(of: selectedGallery) { _, gallery in
             if gallery != nil {
                 preferredCompactColumn = .detail
+            } else {
+                preferredCompactColumn = Self.defaultCompactFeedColumn
             }
             restoredSelectedGalleryPayload = Self.encodeRestoredGallery(gallery)
         }
+        #if os(iOS)
+        .onChange(of: preferredCompactColumn) { _, newColumn in
+            if horizontalSizeClass == .compact && newColumn == .sidebar && selectedGallery != nil {
+                selectedGallery = nil
+            }
+        }
+        #endif
         .task {
             await searchViewModel.restoreDedicatedSearchSession(into: searchAdvancedState)
             if let gallery = appState.pendingIncomingGallery {
@@ -447,8 +460,7 @@ struct MainTabView: View {
             .accessibilityIdentifier("main.sidebar")
             .scrollEdgeEffectStyle(.soft, for: .top)
             .navigationTitle("EhViewer")
-            .frame(minWidth: 160)
-            .navigationSplitViewColumnWidth(min: 160, ideal: sidebarColumnWidth, max: 320)
+            .navigationSplitViewColumnWidth(min: 140, ideal: sidebarColumnWidth, max: 320)
             .onGeometryChange(for: Double.self) { Double($0.size.width.rounded()) } action: { width in
                 if isAdjustingSplitDivider, width >= 160, width <= 320, sidebarColumnWidth != width {
                     sidebarColumnWidth = width
@@ -456,8 +468,7 @@ struct MainTabView: View {
             }
         } content: {
             adaptiveContentView
-                .frame(minWidth: 460)
-                .navigationSplitViewColumnWidth(min: 460, ideal: max(460, feedColumnWidth), max: 900)
+                .navigationSplitViewColumnWidth(min: 300, ideal: max(380, feedColumnWidth), max: 900)
                 .onGeometryChange(for: Double.self) { Double($0.size.width.rounded()) } action: { width in
                     if isAdjustingSplitDivider, width >= 460, width <= 900, feedColumnWidth != width {
                         feedColumnWidth = width
@@ -691,48 +702,70 @@ struct MainTabView: View {
         }
     }
 
-    private func synchronizeNavigation(forCompactWindow isCompact: Bool) {
-        guard isCompact else {
-            compactPath.removeAll()
+    private func scheduleMacNavigationModeUpdate(forWidth width: CGFloat, immediate: Bool = false) {
+        let targetCompact: Bool
+        if Self.forcesWideUITestNavigation {
+            targetCompact = false
+        } else if Self.forcesCompactUITestNavigation {
+            targetCompact = true
+        } else if macUsesCompactNavigation {
+            targetCompact = width < 920
+        } else {
+            targetCompact = width < 880
+        }
+        guard targetCompact != macUsesCompactNavigation else {
+            macResizeTransitionTask?.cancel()
             return
         }
-        guard compactPath.isEmpty else { return }
-        // Preserve both levels when narrowing a window with an open detail
-        // inside tag/uploader search. Back should return to that same feed.
-        var destinations: [CompactDestination] = []
-        if let route = contentRoutes.last {
-            destinations.append(.content(route))
+        // 严禁在 AppKit 窗口实时拖拽缩放期间（inLiveResize == true）销毁重建 NavigationSplitView/NSTableView，
+        // 否则会触发 SwiftUI TableViewListCore_Mac2 致命崩溃；等待 didEndLiveResizeNotification 后再安全切换。
+        if NSApp.windows.contains(where: { $0.isVisible && $0.inLiveResize }) {
+            macResizeTransitionTask?.cancel()
+            return
         }
-        if let gallery = selectedGallery {
-            destinations.append(.gallery(gallery))
+        macResizeTransitionTask?.cancel()
+        macResizeTransitionTask = Task { @MainActor in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            guard !Task.isCancelled,
+                  !NSApp.windows.contains(where: { $0.isVisible && $0.inLiveResize }),
+                  targetCompact != macUsesCompactNavigation else { return }
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                macUsesCompactNavigation = targetCompact
+            }
+            synchronizeNavigation(forCompactWindow: targetCompact)
         }
-        compactPath = destinations
     }
-    #endif
 
-    private var compactTabView: some View {
-        // Compact navigation exposes exactly four primary destinations.
-        // Adding sidebarOnly account tabs here makes compact TabView overflow
-        // them into an automatic “More” item next to our explicit “我的”.
-        // Wide iPad and macOS sidebars keep the direct account shortcuts.
-        TabView(selection: nativeTabSelection) {
-            ForEach(Tab.defaultBottomTabs, id: \.self) { tab in
-                SwiftUI.Tab(
-                    tab.localizedTitle,
-                    systemImage: tab.icon,
-                    value: tab,
-                    role: tab == .search ? .search : nil
-                ) {
-                    tabContent(tab)
+    private func synchronizeNavigation(forCompactWindow isCompact: Bool) {
+        Task { @MainActor in
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                guard isCompact else {
+                    if !compactPath.isEmpty { compactPath.removeAll() }
+                    return
+                }
+                guard compactPath.isEmpty else { return }
+                // Preserve both levels when narrowing a window with an open detail
+                // inside tag/uploader search. Back should return to that same feed.
+                var destinations: [CompactDestination] = []
+                if let route = contentRoutes.last {
+                    destinations.append(.content(route))
+                }
+                if let gallery = selectedGallery {
+                    destinations.append(.gallery(gallery))
+                }
+                if !destinations.isEmpty {
+                    compactPath = destinations
                 }
             }
         }
-        .tabViewStyle(.sidebarAdaptable)
-        .tabViewSearchActivation(.searchTabSelection)
-        #if os(iOS)
-        .toolbarBackground(.hidden, for: .tabBar)
-        #endif
     }
+    #endif
 
     /// TabView 的 binding setter 在用户再次点按已选中的搜索 Tab 时仍会
     /// 收到赋值。借此触发自定义搜索框，而无需拦截平台控制器或替换系统
@@ -756,10 +789,11 @@ struct MainTabView: View {
     }
 
     #if os(iOS)
-    /// iPad landscape keeps the system top tab bar while each destination
-    /// owns a native list/detail split. The previous three-column branch
-    /// bypassed TabView entirely, so iPadOS could not present its top tabs.
-    private var iPadWideTabView: some View {
+    /// 静态四入口 TabView + 原生 NavigationSplitView：
+    /// - Tab 列表在折叠、半开、展开与旋转期间完全不变，避免 UITabBarController 过渡死锁；
+    /// - 每个信息流栏目使用单个持久化 NavigationSplitView，在折叠态自动收起为单栏并保留
+    ///   iPhone Duo 右侧原生导航栏与返回按钮，展开态与半开态由系统自动适配铰链与列宽安全区。
+    private func iOSAdaptiveTabView(containerSize: CGSize) -> some View {
         TabView(selection: nativeTabSelection) {
             ForEach(Tab.defaultBottomTabs, id: \.self) { tab in
                 SwiftUI.Tab(
@@ -768,138 +802,44 @@ struct MainTabView: View {
                     value: tab,
                     role: tab == .search ? .search : nil
                 ) {
-                    iPadWideContent(for: tab)
-                        // Tab bar appearance is a per-destination preference.
-                        // Applying it only to TabView is lost when iPadOS
-                        // lazily swaps a destination, causing the white strip
-                        // to reappear after some tab/rotation transitions.
+                    iOSTabDestination(for: tab, containerSize: containerSize)
                         .toolbarBackground(.hidden, for: .tabBar)
                 }
-            }
-
-            ForEach(Tab.accountTabs, id: \.self) { tab in
-                SwiftUI.Tab(tab.localizedTitle, systemImage: tab.icon, value: tab) {
-                    iPadWideContent(for: tab)
-                        .toolbarBackground(.hidden, for: .tabBar)
-                }
-                .tabPlacement(.sidebarOnly)
             }
         }
         .tabViewStyle(.sidebarAdaptable)
-        // Let iPadOS choose its native floating/sidebar presentation. Forcing
-        // `.tabBar` creates an opaque full-width strip in iPadOS 26 instead of
-        // the system's adaptive glass appearance.
+        .tabViewSearchActivation(.searchTabSelection)
         .toolbarBackground(.hidden, for: .tabBar)
         .toolbar(removing: .sidebarToggle)
-        // iPadOS 的顶部 Tab 会占用安全区，但内容背景默认只从安全区下方
-        // 开始，旋转/切页时便会露出一条不透明白带。只让背景延伸到顶部，
-        // 不移动实际控件，保留状态栏与系统 Tab 的安全布局。
-        .background {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea(.container, edges: .top)
-        }
     }
 
     @ViewBuilder
-    private func iPadWideContent(for tab: Tab) -> some View {
+    private func iOSTabDestination(for tab: Tab, containerSize: CGSize) -> some View {
         if tab == .more {
             MoreTabView(
-                prefersSplitNavigation: true,
+                prefersSplitNavigation: AppSettings.shared.wideScreenListMode == 0
+                    && horizontalSizeClass == .regular
+                    && containerSize.width >= 780
+                    && containerSize.width > containerSize.height,
+                toolbarVerticalEdge: toolbarVerticalEdge,
                 selectedSection: $selectedMoreSection,
                 selectedGallery: $selectedGallery
             )
-        } else {
-            // A two-column NavigationSplitView styles its leading column as a
-            // sidebar on iPadOS. The browser is a feed/detail workspace, so a
-            // fixed content split gives it the same visual hierarchy as macOS
-            // without introducing another sidebar or collapse button.
-            GeometryReader { proxy in
-                let contentWidth = min(max(proxy.size.width * 0.42, 400), 580)
-                HStack(spacing: 0) {
-                    NavigationStack {
-                        adaptiveRootContent(for: tab)
-                            .toolbar(.hidden, for: .navigationBar)
-                    }
-                    .frame(width: contentWidth)
-                    .background { Rectangle().fill(.background) }
-
-                    Divider()
-
-                    NavigationStack {
-                        if let gallery = selectedGallery {
-                            GalleryDetailView(gallery: gallery)
-                                .id(gallery.gid)
-                                .environment(
-                                    \.galleryDetailBackAction,
-                                    GalleryDetailBackAction {
-                                        withAnimation(.smooth(duration: 0.22)) {
-                                            selectedGallery = nil
-                                        }
-                                    }
-                                )
-                        } else {
-                            ContentUnavailableView(
-                                "选择画廊",
-                                systemImage: "photo.stack",
-                                description: Text("从左侧信息流选择一个画廊")
-                            )
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .toolbar(.hidden, for: .navigationBar)
-                    .environment(\.tagNavigationAction, TagNavigationAction { tag in
-                        openDedicatedSearch(tag, advancedState: nil)
-                    })
-                    .environment(\.uploaderSearchNavigationAction, UploaderSearchNavigationAction { keyword in
-                        openDedicatedSearch(keyword, advancedState: nil)
-                    })
-                }
+        } else if AppSettings.shared.wideScreenListMode == 0 {
+            IOSAdaptiveFeedWorkspace(
+                isActiveTab: selectedTab == tab,
+                toolbarVerticalEdge: toolbarVerticalEdge,
+                selectedGallery: $selectedGallery,
+                onOpenTag: { tag in openDedicatedSearch(tag, advancedState: nil) },
+                onOpenUploader: { keyword in openDedicatedSearch(keyword, advancedState: nil) }
+            ) {
+                adaptiveRootContent(for: tab)
             }
-            .toolbar(removing: .sidebarToggle)
+        } else {
+            tabContent(tab)
         }
     }
-
     #endif
-
-    @ViewBuilder
-    private var compactAdaptiveView: some View {
-        // “我的”的紧凑导航由 MoreTabView 自己的 NavigationStack 管理。
-        // 若在这里抢先替换整个 TabView，会失去系统 push 动画和侧滑返回。
-        if let gallery = selectedGallery, selectedTab != .more {
-            NavigationStack {
-                GalleryDetailView(gallery: gallery)
-                    .environment(
-                        \.galleryDetailBackAction,
-                        GalleryDetailBackAction {
-                            selectedGallery = nil
-                            preferredCompactColumn = .content
-                        }
-                    )
-                    .navigationBarBackButtonHidden(true)
-                    #if os(iOS)
-                    .background(Color(uiColor: .systemBackground).ignoresSafeArea())
-                    #endif
-            }
-        } else if let route = contentRoutes.last {
-            if case .search = route {
-                persistentCompactSearchView()
-                    .environment(
-                        \.contentRouteBackAction,
-                        ContentRouteBackAction { popContentRoute(route) }
-                    )
-            } else {
-                GalleryListView(mode: route.listMode, selection: $selectedGallery)
-                    .id(ContentColumnIdentity.route(route))
-                    .environment(
-                        \.contentRouteBackAction,
-                        ContentRouteBackAction { popContentRoute(route) }
-                    )
-            }
-        } else {
-            compactTabView
-        }
-    }
 
     @ViewBuilder
     private var adaptiveContentView: some View {
@@ -1036,6 +976,7 @@ struct MainTabView: View {
     private func persistentCompactSearchView() -> some View {
         let searchView = GalleryListView(
             mode: .search(keyword: ""),
+            compactSelection: compactSelectionBinding(for: .search),
             persistentViewModel: searchViewModel,
             persistentAdvancedSearch: searchAdvancedState,
             searchFocusRequest: dedicatedSearchFocusRequest,
@@ -1247,7 +1188,7 @@ struct MainTabView: View {
         if selectedGallery != nil { selectedGallery = nil }
         if !contentRoutes.isEmpty { contentRoutes.removeAll(keepingCapacity: true) }
         if !compactPath.isEmpty { compactPath.removeAll(keepingCapacity: true) }
-        if preferredCompactColumn != .content { preferredCompactColumn = .content }
+        if preferredCompactColumn != Self.defaultCompactFeedColumn { preferredCompactColumn = Self.defaultCompactFeedColumn }
     }
 
     private func popContentRoute(_ route: ContentRoute) {
@@ -1256,8 +1197,20 @@ struct MainTabView: View {
             // Remove this route and any accidental duplicate/stale routes
             // above it, so a single back action always changes the page.
             contentRoutes.removeSubrange(routeIndex...)
-            preferredCompactColumn = .content
+            preferredCompactColumn = Self.defaultCompactFeedColumn
         }
+    }
+
+    private func compactSelectionBinding(for tab: Tab) -> Binding<GalleryInfo?> {
+        Binding(
+            get: { selectedTab == tab ? selectedGallery : nil },
+            set: { newGallery in
+                guard selectedTab == tab else { return }
+                if selectedGallery?.gid != newGallery?.gid {
+                    selectedGallery = newGallery
+                }
+            }
+        )
     }
 
     @ViewBuilder
@@ -1266,14 +1219,23 @@ struct MainTabView: View {
         case .home:
             GalleryListView(
                 mode: AppSettings.shared.launchPage == 1 ? .popular : .home,
+                compactSelection: compactSelectionBinding(for: .home),
                 persistentViewModel: homeViewModel
             )
         case .search:
             persistentCompactSearchView()
         case .subscription:
-            GalleryListView(mode: .subscription, persistentViewModel: subscriptionViewModel)
+            GalleryListView(
+                mode: .subscription,
+                compactSelection: compactSelectionBinding(for: .subscription),
+                persistentViewModel: subscriptionViewModel
+            )
         case .popular:
-            GalleryListView(mode: .popular, persistentViewModel: popularViewModel)
+            GalleryListView(
+                mode: .popular,
+                compactSelection: compactSelectionBinding(for: .popular),
+                persistentViewModel: popularViewModel
+            )
         case .toplist:
             TopListView()
         case .favorites:
@@ -1294,6 +1256,167 @@ struct MainTabView: View {
         }
     }
 }
+
+
+#if os(iOS)
+/// 持久化单栈自适应分栏工作区：
+/// - `feedPane` 始终是同一个 `NavigationStack` 实例，折展、半开、旋转时永不销毁重建，避免详情页过渡卡死；
+/// - 遵循 Apple iPhone Duo 官方指南：当系统在右侧展示垂直导航栏（`toolbarVerticalEdge == .trailing`）且处于展开横屏时，
+///   将信息流置于右侧、画廊详情置于左侧，与闭合外屏单手握持与导航栏位置保持完全连续；
+/// - 在 iPad 或左侧多任务分屏下保持传统左信息流、右详情布局；半开时自动对齐铰链并全开恢复列宽。
+private struct IOSAdaptiveFeedWorkspace<FeedContent: View>: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    let isActiveTab: Bool
+    let toolbarVerticalEdge: HorizontalEdge?
+    @Binding var selectedGallery: GalleryInfo?
+    let onOpenTag: (String) -> Void
+    let onOpenUploader: (String) -> Void
+    @ViewBuilder let feedContent: () -> FeedContent
+
+    @State private var compactDetailPath: [GalleryInfo] = []
+
+    var body: some View {
+        GeometryReader { proxy in
+            let showsTwoColumns = horizontalSizeClass == .regular && proxy.size.width >= 780 && proxy.size.width > proxy.size.height
+            let placesFeedOnTrailing = showsTwoColumns
+                && toolbarVerticalEdge == .trailing
+                && proxy.size.width >= proxy.size.height
+            let activeDivision: CGRect? = {
+                if #available(iOS 27.1, *),
+                   let division = proxy.reservedRegions(kind: .division).first(where: {
+                       $0.isActive && $0.frame.width > 0 && $0.frame.height > 0
+                   }) {
+                    return division.frame
+                }
+                return nil
+            }()
+            let hasVerticalFold = activeDivision.map {
+                $0.height > $0.width && $0.minX >= 240 && (proxy.size.width - $0.maxX) >= 240
+            } ?? false
+
+            let feedWidth: CGFloat = {
+                if hasVerticalFold, let division = activeDivision {
+                    if placesFeedOnTrailing {
+                        return max(280, proxy.size.width - division.maxX)
+                    } else {
+                        return max(280, division.minX)
+                    }
+                }
+                return min(max(proxy.size.width * 0.42, 360), 500)
+            }()
+            let dividerWidth = max(1, hasVerticalFold ? (activeDivision?.width ?? 1) : 1)
+
+            let feedInnerEdge: Edge.Set = showsTwoColumns ? (placesFeedOnTrailing ? .leading : .trailing) : []
+            let detailInnerEdge: Edge.Set = showsTwoColumns ? (placesFeedOnTrailing ? .trailing : .leading) : []
+
+            let feedPane = NavigationStack(path: $compactDetailPath) {
+                feedContent()
+                    .resetInnerEdgeSafeArea(feedInnerEdge)
+                    .toolbar(.hidden, for: .navigationBar)
+                    .navigationDestination(for: GalleryInfo.self) { gallery in
+                        GalleryDetailView(gallery: gallery)
+                            .id(gallery.gid)
+                            .environment(\.tagNavigationAction, TagNavigationAction(navigate: onOpenTag))
+                            .environment(\.uploaderSearchNavigationAction, UploaderSearchNavigationAction(navigate: onOpenUploader))
+                    }
+            }
+            .background { Rectangle().fill(.background) }
+
+            let detailPane = NavigationStack {
+                Group {
+                    if let gallery = selectedGallery {
+                        GalleryDetailView(gallery: gallery)
+                            .id(gallery.gid)
+                    } else {
+                        ContentUnavailableView(
+                            "选择画廊",
+                            systemImage: "photo.stack",
+                            description: Text(placesFeedOnTrailing ? "从右侧信息流选择一个画廊" : "从左侧信息流选择一个画廊")
+                        )
+                    }
+                }
+                .resetInnerEdgeSafeArea(detailInnerEdge)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .toolbar(.hidden, for: .navigationBar)
+            .environment(\.tagNavigationAction, TagNavigationAction(navigate: onOpenTag))
+            .environment(\.uploaderSearchNavigationAction, UploaderSearchNavigationAction(navigate: onOpenUploader))
+
+            let dividerView = ZStack {
+                Color.clear.frame(width: dividerWidth)
+                Divider()
+            }
+            .frame(width: dividerWidth)
+
+            HStack(spacing: 0) {
+                if showsTwoColumns && placesFeedOnTrailing {
+                    detailPane
+                        .ignoresSafeArea(.container, edges: .trailing)
+                    dividerView
+                }
+
+                feedPane
+                    .ignoresSafeArea(
+                        .container,
+                        edges: showsTwoColumns ? (placesFeedOnTrailing ? .leading : .trailing) : []
+                    )
+                    .frame(width: showsTwoColumns ? feedWidth : nil)
+                    .frame(maxWidth: showsTwoColumns ? nil : .infinity, maxHeight: .infinity)
+
+                if showsTwoColumns && !placesFeedOnTrailing {
+                    dividerView
+                    detailPane
+                        .ignoresSafeArea(.container, edges: .leading)
+                }
+            }
+            .onChange(of: showsTwoColumns, initial: true) { _, isTwoColumns in
+                guard isActiveTab else { return }
+                syncCompactPath(forTwoColumns: isTwoColumns)
+            }
+            .onChange(of: selectedGallery?.gid) { _, newGID in
+                guard isActiveTab, !showsTwoColumns else { return }
+                if let gallery = selectedGallery, newGID != nil {
+                    if compactDetailPath.last?.gid != gallery.gid {
+                        compactDetailPath = [gallery]
+                    }
+                } else if !compactDetailPath.isEmpty {
+                    compactDetailPath.removeAll()
+                }
+            }
+            .onChange(of: compactDetailPath) { oldPath, newPath in
+                guard isActiveTab, !showsTwoColumns else { return }
+                if let top = newPath.last {
+                    if selectedGallery?.gid != top.gid {
+                        selectedGallery = top
+                    }
+                } else if !oldPath.isEmpty, selectedGallery != nil {
+                    selectedGallery = nil
+                }
+            }
+        }
+        .toolbar(removing: .sidebarToggle)
+    }
+
+    private func syncCompactPath(forTwoColumns isTwoColumns: Bool) {
+        Task { @MainActor in
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                if isTwoColumns {
+                    if !compactDetailPath.isEmpty {
+                        compactDetailPath.removeAll()
+                    }
+                } else if let gallery = selectedGallery {
+                    if compactDetailPath.last?.gid != gallery.gid {
+                        compactDetailPath = [gallery]
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
 
 #Preview {
     MainTabView()

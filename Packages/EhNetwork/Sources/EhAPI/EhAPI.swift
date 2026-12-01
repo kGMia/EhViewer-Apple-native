@@ -58,12 +58,11 @@ public actor EhAPI {
         // 不设置自定义 delegate，不设置 connectionProxyDictionary
         // 让系统自动处理 VPN/代理/TLS 全部流程
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
         config.httpCookieStorage = .shared
         config.urlCache = documentCache
         config.httpMaximumConnectionsPerHost = 6
-        config.httpShouldUsePipelining = true
         config.requestCachePolicy = .useProtocolCachePolicy
         config.allowsCellularAccess = true
         // 不使用 waitsForConnectivity — 立即尝试，快速失败后交由域名前置回退
@@ -71,12 +70,11 @@ public actor EhAPI {
 
         // 图片 session — 仅自定义重定向行为 (不跟随重定向)
         let imgConfig = URLSessionConfiguration.default
-        imgConfig.timeoutIntervalForRequest = 15
+        imgConfig.timeoutIntervalForRequest = 12
         imgConfig.timeoutIntervalForResource = 20
         imgConfig.httpCookieStorage = .shared
         imgConfig.urlCache = imageResponseCache
         imgConfig.httpMaximumConnectionsPerHost = 6
-        imgConfig.httpShouldUsePipelining = true
         imgConfig.requestCachePolicy = .useProtocolCachePolicy
         imgConfig.allowsCellularAccess = true
         imageSession = URLSession(configuration: imgConfig, delegate: RedirectBlockDelegate(), delegateQueue: nil)
@@ -85,12 +83,11 @@ public actor EhAPI {
         // 当主要 session 因 VPN 分流不当 / DNS 污染 / GFW SNI 拦截导致失败时，
         // 使用内置 IP 地址直连服务器，复刻 Android 端的默认行为
         let directConfig = URLSessionConfiguration.default
-        directConfig.timeoutIntervalForRequest = 10
-        directConfig.timeoutIntervalForResource = 20
+        directConfig.timeoutIntervalForRequest = 8
+        directConfig.timeoutIntervalForResource = 16
         directConfig.httpCookieStorage = .shared
         directConfig.urlCache = documentCache
         directConfig.httpMaximumConnectionsPerHost = 4
-        directConfig.httpShouldUsePipelining = true
         directConfig.allowsCellularAccess = true
         directConfig.connectionProxyDictionary = [:]  // 绕过 HTTP 代理设置
         directSession = URLSession(
@@ -105,7 +102,6 @@ public actor EhAPI {
         directImgConfig.httpCookieStorage = .shared
         directImgConfig.urlCache = imageResponseCache
         directImgConfig.httpMaximumConnectionsPerHost = 4
-        directImgConfig.httpShouldUsePipelining = true
         directImgConfig.allowsCellularAccess = true
         directImgConfig.connectionProxyDictionary = [:]  // 绕过 HTTP 代理设置
         directImageSession = URLSession(
@@ -180,37 +176,43 @@ public actor EhAPI {
         using fallbackSession: URLSession,
         originalError: Error
     ) async throws -> (Data, URLResponse) {
-        let frontedRequest = EhDNS.shared.forceDomainFronting(to: request)
-
-        // 如果没有内置 IP (forceDomainFronting 返回原始请求)，直接抛原始错误
-        guard frontedRequest.url != request.url else {
+        let candidates = EhDNS.shared.forceDomainFrontingCandidates(to: request, limit: 3)
+        guard !candidates.isEmpty else {
             print("[EhAPI] 无内置 IP 可用于域名前置，抛出原始错误")
             throw originalError
         }
 
         let host = request.url?.host ?? "unknown"
-        let ip = frontedRequest.url?.host ?? "unknown"
-        print("[EhAPI] 主要请求失败 (\(originalError.localizedDescription))，尝试域名前置直连: \(host) → \(ip)")
-
-        do {
-            return try await fallbackSession.data(for: frontedRequest)
-        } catch {
-            // 域名前置也失败了，抛出原始错误 (用户更容易理解)
-            print("[EhAPI] 域名前置也失败: \(error.localizedDescription)")
-            throw originalError
+        for (index, frontedRequest) in candidates.enumerated() {
+            try Task.checkCancellation()
+            let ip = frontedRequest.url?.host ?? "unknown"
+            print("[EhAPI] 主要请求失败 (\(originalError.localizedDescription))，尝试域名前置直连 (\(index + 1)/\(candidates.count)): \(host) → \(ip)")
+            do {
+                return try await fallbackSession.data(for: frontedRequest)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                print("[EhAPI] 域名前置候选 \(ip) 失败: \(error.localizedDescription)")
+            }
         }
+
+        // 全部候选 IP 均失败，抛出原始错误
+        throw originalError
     }
 
     /// 判断是否应该尝试域名前置直连回退
     private static func shouldTryDirectFallback(_ error: Error) -> Bool {
         guard let urlError = error as? URLError else { return false }
         switch urlError.code {
-        case .cannotConnectToHost,    // 无法连接 (代理 503 / 连接被拒)
-             .cannotFindHost,         // DNS 解析失败
-             .dnsLookupFailed,        // DNS 查找失败
-             .timedOut,               // 超时 (可能被 GFW RST)
-             .networkConnectionLost,  // 连接中断 (代理返回 503)
-             .secureConnectionFailed: // TLS 握手失败
+        case .cannotConnectToHost,          // 无法连接 (代理 503 / 连接被拒)
+             .cannotFindHost,               // DNS 解析失败
+             .dnsLookupFailed,              // DNS 查找失败
+             .timedOut,                     // 超时 (可能被 GFW RST)
+             .networkConnectionLost,        // 连接中断 (代理返回 503)
+             .secureConnectionFailed,       // TLS 握手失败
+             .serverCertificateUntrusted,   // DNS 污染返回假 IP 导致的证书错误
+             .serverCertificateHasUnknownRoot,
+             .serverCertificateHasBadDate:
             return true
         default:
             return false
@@ -390,7 +392,13 @@ public actor EhAPI {
             throw EhError.invalidUrl
         }
 
-        let site = AppSettings.shared.gallerySite
+        // Match the request endpoint, including E-only ranking links.
+        let site: EhSite
+        switch requestUrl.host?.lowercased() {
+        case EhURL.domainE: site = .eHentai
+        case EhURL.domainEX: site = .exHentai
+        default: site = AppSettings.shared.gallerySite
+        }
         let request = EhRequestBuilder.buildGetRequest(
             url: requestUrl,
             referer: EhURL.referer(for: site)

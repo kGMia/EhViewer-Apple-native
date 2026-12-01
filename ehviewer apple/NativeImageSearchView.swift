@@ -131,6 +131,7 @@ struct NativeImageSearchView: View {
                     Button("取消") { work?.cancel(); dismiss() }
                 }
             }
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

@@ -247,6 +247,16 @@ private actor ThumbnailImagePipeline {
         maxPixelSize: CGFloat,
         maxRetries: Int
     ) async -> LoadedThumbnail? {
+        if url.isFileURL {
+            let fileData: Data? = await Task.detached(priority: .utility) {
+                try? Data(contentsOf: url)
+            }.value
+            guard let fileData, let image = await decode(fileData, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            return LoadedThumbnail(image: image)
+        }
+
         var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy)
         request.setValue(referer, forHTTPHeaderField: "Referer")
 
@@ -550,7 +560,7 @@ struct PlatformAnimatedImageView: View {
     let image: PlatformImage
     let contentMode: ContentMode
 
-    @Environment(\.systemPrefersReducedResourceUsage) private var reducedResourceUsage
+    @State private var reducedResourceUsage = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isVisible = false
@@ -562,6 +572,7 @@ struct PlatformAnimatedImageView: View {
             isPlaying: isVisible && scenePhase == .active && !reduceMotion && !reducedResourceUsage
         )
         .aspectRatio(image.size, contentMode: contentMode)
+        .observeReducedResourceUsage($reducedResourceUsage)
         // Both call sites live in scroll views. A low threshold also supports
         // tall reader pages which never occupy half their own height onscreen.
         .onScrollVisibilityChange(threshold: 0.01) { isVisible = $0 }

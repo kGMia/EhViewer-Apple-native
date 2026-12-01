@@ -130,3 +130,213 @@ nonisolated func debugLog(_ message: @autoclosure () -> String, file: String = #
     print("[\(filename):\(line)] \(message())")
     #endif
 }
+
+// MARK: - OS 26 / 27 / 27.2 跨版本适配辅助
+
+private struct ReducedResourceUsageObserverModifier: ViewModifier {
+    @Binding var isReduced: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27.0, macOS 27.0, *) {
+            content.modifier(OS27ReducedResourceUsageObserver(isReduced: $isReduced))
+        } else {
+            content
+                .onAppear {
+                    isReduced = ProcessInfo.processInfo.isLowPowerModeEnabled
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+                    isReduced = ProcessInfo.processInfo.isLowPowerModeEnabled
+                }
+        }
+    }
+}
+
+@available(iOS 27.0, macOS 27.0, *)
+private struct OS27ReducedResourceUsageObserver: ViewModifier {
+    @Environment(\.systemPrefersReducedResourceUsage) private var systemPrefersReducedResourceUsage
+    @Binding var isReduced: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { isReduced = systemPrefersReducedResourceUsage }
+            .onChange(of: systemPrefersReducedResourceUsage) { _, newValue in
+                isReduced = newValue
+            }
+    }
+}
+
+
+#if os(iOS)
+private struct ToolbarVerticalEdgeObserverModifier: ViewModifier {
+    @Binding var edge: HorizontalEdge?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27.1, *) {
+            content.modifier(OS27ToolbarVerticalEdgeObserver(edge: $edge))
+        } else {
+            content
+        }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct OS27ToolbarVerticalEdgeObserver: ViewModifier {
+    @Environment(\.toolbarVerticalEdge) private var toolbarVerticalEdge
+    @Binding var edge: HorizontalEdge?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                if edge != toolbarVerticalEdge {
+                    edge = toolbarVerticalEdge
+                }
+            }
+            .onChange(of: toolbarVerticalEdge) { _, newValue in
+                if edge != newValue {
+                    edge = newValue
+                }
+            }
+    }
+}
+#endif
+
+
+#if os(iOS)
+/// 在 iPhone Duo 横屏双栏中，TabView 的侧边垂直栏会通过 UIKit 将外侧 safeAreaInsets
+/// 传递给不贴近屏幕外边缘的内侧 NavigationStack，导致两栏之间出现多余空白。
+/// 此桥接视图仅在导航控制器对应边缘距离窗口边缘 > 20pt 时抵消该幽灵内边距，不影响真实窗口安全区。
+private struct InnerEdgeSafeAreaResetter: UIViewControllerRepresentable {
+    let edges: Edge.Set
+
+    func makeUIViewController(context: Context) -> ResetterViewController {
+        let vc = ResetterViewController()
+        vc.ignoredEdges = edges
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: ResetterViewController, context: Context) {
+        uiViewController.ignoredEdges = edges
+        uiViewController.applyReset()
+    }
+
+    final class ResetterViewController: UIViewController {
+        var ignoredEdges: Edge.Set = []
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            applyReset()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            applyReset()
+        }
+
+        override func viewSafeAreaInsetsDidChange() {
+            super.viewSafeAreaInsetsDidChange()
+            applyReset()
+        }
+
+        private var isApplying = false
+
+        func applyReset() {
+            guard !isApplying,
+                  let nav = navigationController,
+                  let window = nav.view.window else { return }
+            isApplying = true
+            defer { isApplying = false }
+            let frameInWindow = nav.view.convert(nav.view.bounds, to: window)
+            let isRTL = nav.view.effectiveUserInterfaceLayoutDirection == .rightToLeft
+
+            let resetLeft = isRTL ? ignoredEdges.contains(.trailing) : ignoredEdges.contains(.leading)
+            let resetRight = isRTL ? ignoredEdges.contains(.leading) : ignoredEdges.contains(.trailing)
+
+            let currentExtra = nav.additionalSafeAreaInsets
+            let inheritedLeft = nav.view.safeAreaInsets.left - currentExtra.left
+            let inheritedRight = nav.view.safeAreaInsets.right - currentExtra.right
+
+            var desired = currentExtra
+            if resetLeft && frameInWindow.minX > 20 && inheritedLeft > 0.5 {
+                desired.left = -inheritedLeft
+            } else if currentExtra.left != 0 {
+                desired.left = 0
+            }
+
+            if resetRight && (window.bounds.width - frameInWindow.maxX) > 20 && inheritedRight > 0.5 {
+                desired.right = -inheritedRight
+            } else if currentExtra.right != 0 {
+                desired.right = 0
+            }
+
+            if abs(desired.left - currentExtra.left) > 0.5 || abs(desired.right - currentExtra.right) > 0.5 {
+                nav.additionalSafeAreaInsets = desired
+            }
+        }
+    }
+}
+#endif
+
+extension View {
+    /// OS 27+ 读取 `systemPrefersReducedResourceUsage`，OS 26 回退至系统低电量状态通知。
+    func observeReducedResourceUsage(_ isReduced: Binding<Bool>) -> some View {
+        modifier(ReducedResourceUsageObserverModifier(isReduced: isReduced))
+    }
+
+    /// iOS 27.1+ 读取 `toolbarVerticalEdge`（iPhone Duo 侧边垂直栏所在边缘），低版本与 macOS 保持 nil。
+    @ViewBuilder
+    func observeToolbarVerticalEdge(_ edge: Binding<HorizontalEdge?>) -> some View {
+        #if os(iOS)
+        modifier(ToolbarVerticalEdgeObserverModifier(edge: edge))
+        #else
+        self
+        #endif
+    }
+
+    /// 清除双栏内侧 NavigationStack 从外层 TabView 垂直栏误继承的水平安全区空白。
+    @ViewBuilder
+    func resetInnerEdgeSafeArea(_ edges: Edge.Set) -> some View {
+        #if os(iOS)
+        self.background(InnerEdgeSafeAreaResetter(edges: edges).allowsHitTesting(false))
+        #else
+        self
+        #endif
+    }
+
+    /// OS 27.2 原生二级页居中标题布局，低版本保持系统默认行为。
+    @ViewBuilder
+    func centeredSecondaryNavigationTitle() -> some View {
+        #if os(iOS)
+        if #available(iOS 27.2, *) {
+            self.toolbarTitleAlignment(.center)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+
+    /// 保留居中默认表单布局（避免 iPadOS 上弹窗偏右显示）。
+    @ViewBuilder
+    func adaptiveTrailingSheetPlacement() -> some View {
+        self
+    }
+
+    /// OS 27+（macOS 26+）在表单包含未提交内容时提供原生防误关确认对话。
+    @ViewBuilder
+    func adaptiveDismissalConfirmation<A: View>(
+        _ titleKey: LocalizedStringKey,
+        shouldPresent: Bool,
+        @ViewBuilder actions: () -> A
+    ) -> some View {
+        #if os(macOS)
+        self.dismissalConfirmationDialog(titleKey, shouldPresent: shouldPresent, actions: actions)
+        #else
+        if #available(iOS 27.0, *) {
+            self.dismissalConfirmationDialog(titleKey, shouldPresent: shouldPresent, actions: actions)
+        } else {
+            self.interactiveDismissDisabled(shouldPresent)
+        }
+        #endif
+    }
+}

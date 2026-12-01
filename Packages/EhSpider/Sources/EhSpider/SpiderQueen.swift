@@ -46,7 +46,6 @@ public actor SpiderQueen {
         // 一个长寿命会话复用 HTTP/2/TLS 连接；每台主机的连接上限
         // 与全局图片限流器一致，避免 URLSession 内再排一层无界队列。
         config.httpMaximumConnectionsPerHost = 5
-        config.httpShouldUsePipelining = true
         config.waitsForConnectivity = true
         // 原图会立即落盘到 SpiderDen，不再存一份 URLCache 副本，
         // 可显著降低连续下载时的磁盘写入与缓存污染。
@@ -127,45 +126,96 @@ public actor SpiderQueen {
     }
 
     /// 开始下载模式 (对应 Android setMode(MODE_DOWNLOAD))
-    /// 使用 TaskGroup 实现并发控制，等待所有页面下载完成后再返回
+    /// 首轮先为所有未完成页面执行一次首次下载，失败页延后至后续重试轮次，
+    /// 避免少数超时页在并发槽位内原地退避睡眠，阻塞后续页面的首次下载。
     public func startDownload() async {
         mode = .download
 
-        // 收集需要下载的页面索引
-        var pagesToDownload: [Int] = []
-        for i in 0..<pageStates.count {
-            if pageStates[i] != Self.stateFinish {
-                pagesToDownload.append(i)
+        var pendingPages = pageStates.indices.filter { pageStates[$0] != Self.stateFinish }
+        guard !pendingPages.isEmpty else { return }
+
+        let maxRetries = 5
+        var lastErrors: [Int: Error] = [:]
+
+        for attempt in 0..<maxRetries {
+            guard !pendingPages.isEmpty, !Task.isCancelled else { break }
+
+            if attempt > 0 {
+                showKey = nil
+                let userDelay = max(500, AppSettings.shared.downloadDelay)
+                let delay = UInt64(userDelay) * UInt64(pow(2.0, Double(attempt - 1))) * 1_000_000
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled else { break }
             }
-        }
 
-        guard !pagesToDownload.isEmpty else { return }
+            let passPages = pendingPages
+            let concurrency = max(1, maxConcurrent)
+            let summary = await withTaskGroup(of: PageAttemptOutcome.self, returning: PassSummary.self) { group in
+                var inFlight = 0
+                var cursor = 0
+                var failedInPass: [Int] = []
+                var passErrors: [Int: Error] = [:]
+                var stopDownload = false
 
-        // 使用 TaskGroup 配合信号量控制并发数 (对齐 Android SpiderQueen.mWorkerPool)
-        await withTaskGroup(of: Void.self) { group in
-            var inFlight = 0
-            var index = 0
-
-            while index < pagesToDownload.count {
-                if inFlight < maxConcurrent {
-                    let pageIndex = pagesToDownload[index]
-                    pageStates[pageIndex] = Self.stateLoading
-                    group.addTask { [weak self] in
-                        guard let self = self else { return }
-                        await self.loadPage(index: pageIndex)
+                func consume(_ outcome: PageAttemptOutcome) {
+                    switch outcome {
+                    case .finished, .cancelled:
+                        break
+                    case .stopAll:
+                        stopDownload = true
+                    case .failed(let pageIndex, let error):
+                        passErrors[pageIndex] = error
+                        failedInPass.append(pageIndex)
                     }
-                    inFlight += 1
-                    index += 1
-                } else {
-                    // 等待一个任务完成再继续
-                    await group.next()
-                    inFlight -= 1
                 }
+
+                while cursor < passPages.count && !stopDownload && !Task.isCancelled {
+                    if inFlight < concurrency {
+                        let pageIndex = passPages[cursor]
+                        pageStates[pageIndex] = Self.stateLoading
+                        group.addTask { [weak self] in
+                            guard let self else { return .cancelled }
+                            return await self.loadPageOnce(index: pageIndex)
+                        }
+                        inFlight += 1
+                        cursor += 1
+                    } else if let outcome = await group.next() {
+                        inFlight -= 1
+                        consume(outcome)
+                    }
+                }
+
+                while let outcome = await group.next() {
+                    consume(outcome)
+                }
+
+                return PassSummary(
+                    failedPages: failedInPass,
+                    errors: passErrors,
+                    stopDownload: stopDownload
+                )
             }
 
-            // 等待剩余任务完成
-            await group.waitForAll()
+            for (pageIndex, error) in summary.errors {
+                lastErrors[pageIndex] = error
+            }
+            if summary.stopDownload {
+                break
+            }
+            pendingPages = summary.failedPages
         }
+
+        for pageIndex in pendingPages where pageStates[pageIndex] != Self.stateFinish {
+            pageStates[pageIndex] = Self.stateFailed
+            await delegate?.onPageFailed(index: pageIndex, error: lastErrors[pageIndex] ?? SpiderError.networkError)
+            activeTasks.removeValue(forKey: pageIndex)
+        }
+    }
+
+    private struct PassSummary: Sendable {
+        let failedPages: [Int]
+        let errors: [Int: Error]
+        let stopDownload: Bool
     }
 
     /// 获取页面状态
@@ -215,94 +265,110 @@ public actor SpiderQueen {
 
     // MARK: - 核心加载管线 (对应 Android SpiderQueen.run)
 
-    /// 加载单页图片 (对齐 Android SpiderWorker.downloadImage 最多重试 5 次)
-    /// 管线: 检查缓存 → 获取 pToken → 构建页面 URL → 获取图片 URL → 下载图片 → 存储
+    private enum PageAttemptOutcome: Sendable {
+        case finished
+        case cancelled
+        case stopAll
+        case failed(Int, Error)
+    }
+
+    /// 执行单次页面加载尝试（不原地退避等待），便于批量下载调度在首轮优先完成所有可达页面。
+    private func loadPageOnce(index: Int) async -> PageAttemptOutcome {
+        do {
+            try Task.checkCancellation()
+            // 0. 检查是否已在缓存/下载目录中 (快速路径：续传不重复下载)
+            if await spiderDen.contain(index: index) {
+                pageStates[index] = Self.stateFinish
+                if let fileUrl = await spiderDen.getImageFileURL(index: index) {
+                    imageUrls[index] = fileUrl.absoluteString
+                    await delegate?.onPageLoaded(index: index, imageUrl: fileUrl.absoluteString)
+                }
+                activeTasks.removeValue(forKey: index)
+                return .finished
+            }
+
+            // 1. 获取 pToken
+            let pToken = try await getPToken(for: index)
+
+            // 2. 获取图片 URL
+            let imageUrl: String
+            let originImageUrl: String?
+            if showKey == nil {
+                let result = try await fetchPageHtml(gid: galleryInfo.gid, index: index, pToken: pToken)
+                showKey = result.showKey
+                imageUrl = result.imageUrl
+                originImageUrl = result.originImageUrl
+            } else {
+                let currentShowKey = showKey ?? ""
+                let result = try await fetchPageApi(
+                    gid: galleryInfo.gid,
+                    index: index,
+                    pToken: pToken,
+                    showKey: currentShowKey
+                )
+                if let newShowKey = result.showKey {
+                    showKey = newShowKey
+                }
+                imageUrl = result.imageUrl
+                originImageUrl = result.originImageUrl
+            }
+
+            // 2.5 如果用户启用了"下载原始图片"且有原图 URL，优先使用
+            let finalImageUrl: String
+            if AppSettings.shared.downloadOriginImage,
+               let origin = originImageUrl, !origin.isEmpty {
+                finalImageUrl = origin
+            } else {
+                finalImageUrl = imageUrl
+            }
+
+            // 3. URL 有效性
+            guard !finalImageUrl.isEmpty else {
+                throw SpiderError.emptyImageUrl
+            }
+
+            // 4. 509 检测
+            if finalImageUrl.contains("509.gif") || finalImageUrl.contains("509s.gif") {
+                pageStates[index] = Self.stateFailed
+                await delegate?.onImageLimitReached()
+                activeTasks.removeValue(forKey: index)
+                return .stopAll
+            }
+
+            // 5. 下载图片并存储
+            try await downloadAndStore(imageUrl: finalImageUrl, index: index)
+
+            // 6. 保存结果
+            imageUrls[index] = finalImageUrl
+            pageStates[index] = Self.stateFinish
+            await delegate?.onPageLoaded(index: index, imageUrl: finalImageUrl)
+            activeTasks.removeValue(forKey: index)
+            return .finished
+        } catch is CancellationError {
+            pageStates[index] = Self.stateNone
+            activeTasks.removeValue(forKey: index)
+            return .cancelled
+        } catch SpiderError.diskFull {
+            pageStates[index] = Self.stateFailed
+            activeTasks.removeValue(forKey: index)
+            return .stopAll
+        } catch {
+            return .failed(index, error)
+        }
+    }
+
+    /// 加载单页图片 (阅读模式单页按需加载，最多重试 5 次)
     private func loadPage(index: Int) async {
         let maxRetries = 5
         var lastError: Error?
 
         for attempt in 0..<maxRetries {
-            do {
-                // 0. 检查是否已在缓存/下载目录中 (快速路径)
-                if await spiderDen.contain(index: index) {
-                    pageStates[index] = Self.stateFinish
-                    if let fileUrl = await spiderDen.getImageFileURL(index: index) {
-                        imageUrls[index] = fileUrl.absoluteString
-                        await delegate?.onPageLoaded(index: index, imageUrl: fileUrl.absoluteString)
-                    }
-                    activeTasks.removeValue(forKey: index)
-                    return
-                }
-
-                // 1. 获取 pToken
-                let pToken = try await getPToken(for: index)
-
-                // 2. 获取图片 URL
-                let imageUrl: String
-                let originImageUrl: String?
-                if showKey == nil {
-                    let result = try await fetchPageHtml(gid: galleryInfo.gid, index: index, pToken: pToken)
-                    showKey = result.showKey
-                    imageUrl = result.imageUrl
-                    originImageUrl = result.originImageUrl
-                } else {
-                    // showKey is guaranteed non-nil here
-                    let currentShowKey = showKey ?? ""
-                    let result = try await fetchPageApi(
-                        gid: galleryInfo.gid,
-                        index: index,
-                        pToken: pToken,
-                        showKey: currentShowKey
-                    )
-                    if let newShowKey = result.showKey {
-                        showKey = newShowKey
-                    }
-                    imageUrl = result.imageUrl
-                    originImageUrl = result.originImageUrl
-                }
-
-                // 2.5 如果用户启用了"下载原始图片"且有原图 URL，优先使用 (对齐 Android downloadOriginImage)
-                let finalImageUrl: String
-                if AppSettings.shared.downloadOriginImage,
-                   let origin = originImageUrl, !origin.isEmpty {
-                    finalImageUrl = origin
-                } else {
-                    finalImageUrl = imageUrl
-                }
-
-                // 3. URL 有效性
-                guard !finalImageUrl.isEmpty else {
-                    throw SpiderError.emptyImageUrl
-                }
-
-                // 4. 509 检测
-                if finalImageUrl.contains("509.gif") || finalImageUrl.contains("509s.gif") {
-                    pageStates[index] = Self.stateFailed
-                    await delegate?.onImageLimitReached()
-                    activeTasks.removeValue(forKey: index)
-                    return
-                }
-
-                // 5. 下载图片并存储
-                try await downloadAndStore(imageUrl: finalImageUrl, index: index)
-
-                // 6. 保存结果
-                imageUrls[index] = finalImageUrl
-                pageStates[index] = Self.stateFinish
-                await delegate?.onPageLoaded(index: index, imageUrl: finalImageUrl)
-                activeTasks.removeValue(forKey: index)
+            switch await loadPageOnce(index: index) {
+            case .finished, .cancelled, .stopAll:
                 return
-
-            } catch is CancellationError {
-                pageStates[index] = Self.stateNone
-                activeTasks.removeValue(forKey: index)
-                return
-            } catch {
+            case .failed(_, let error):
                 lastError = error
-                // showKey 可能过期，清除后下次使用 HTML 方式
                 if attempt > 0 { showKey = nil }
-                // 使用用户配置的下载延迟 (downloadDelay, 毫秒) 作为基础，
-                // 结合指数退避: base * 2^attempt (对齐 Android SpiderQueen 重试策略)
                 if attempt < maxRetries - 1 {
                     let userDelay = max(500, AppSettings.shared.downloadDelay)
                     let delay = UInt64(userDelay) * UInt64(pow(2.0, Double(attempt))) * 1_000_000
@@ -311,7 +377,6 @@ public actor SpiderQueen {
             }
         }
 
-        // 所有重试失败
         pageStates[index] = Self.stateFailed
         await delegate?.onPageFailed(index: index, error: lastError ?? SpiderError.networkError)
         activeTasks.removeValue(forKey: index)

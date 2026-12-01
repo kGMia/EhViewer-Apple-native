@@ -825,6 +825,25 @@ struct ehviewer_appleTests {
     }
 
     @Test @MainActor
+    func resizingReaderPreservesSecondaryPageAndIgnoresStaleSpread() {
+        let model = ReaderViewModel()
+        model.totalPages = 8
+        model.firstPageStandalone = true
+        model.synchronizePagePosition(2)
+        model.updateLayout(screenWidth: 1100, screenHeight: 750)
+        #expect(model.currentPage == 2)
+        #expect(model.lazyCurrentPage == 2)
+        #expect(model.pageTurnTarget(forSpreadID: model.currentSpreadIndex) == nil)
+        #expect(model.pageTurnTarget(forSpreadID: 2) == 3)
+        #expect(model.pageTurnTarget(forSpreadID: -1) == nil)
+        #expect(model.pageTurnTarget(forSpreadID: 99) == nil)
+        #expect(model.pageTurnTarget(forSpreadID: nil) == nil)
+        model.updateLayout(screenWidth: 500, screenHeight: 850)
+        #expect(model.currentPage == 2)
+        #expect(model.verticalScrollPage == 2)
+    }
+
+    @Test @MainActor
     func doublePageLayoutCanPairTheFirstPage() {
         let viewModel = ReaderViewModel()
         viewModel.totalPages = 5

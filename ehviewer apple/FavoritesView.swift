@@ -506,6 +506,7 @@ struct FavoritesView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 }
             }
         }
@@ -731,6 +732,7 @@ struct FavoritesView: View {
                 }
             }
             .listStyle(.plain)
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .refreshable {
                 await favoriteIndex.syncIfNeeded(force: true)
                 loadIndexedFavorites()
