@@ -85,6 +85,7 @@ struct WatchLaterView: View {
             }
         }
         .navigationTitle("稍后再看")
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .searchableWhen(!isPushed, text: $searchText, prompt: "搜索稍后再看")
@@ -147,11 +148,10 @@ struct WatchLaterView: View {
                         }
                     }
                 }
-                .contextMenu {
-                    Button(role: .destructive) { remove(record.gid) } label: {
-                        Label("从稍后再看移除", systemImage: "bookmark.slash")
-                    }
-                }
+                // GalleryRow already exposes the same removal action through
+                // its native platform menu. Avoid wrapping it in a second
+                // SwiftUI context menu, which recreates the expensive first-use
+                // hosting snapshot that the feed deliberately bypasses.
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                     Button(role: .destructive) { remove(record.gid) } label: {
                         Label("移除", systemImage: "bookmark.slash")
@@ -162,6 +162,7 @@ struct WatchLaterView: View {
             }
         }
         .listStyle(.plain)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .navigationDestination(for: GalleryInfo.self) { gallery in
             GalleryDetailView(gallery: gallery)
         }

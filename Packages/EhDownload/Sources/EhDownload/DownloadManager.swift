@@ -156,7 +156,40 @@ public actor DownloadManager {
         }
     }
 
-    /// 暂停下载
+    /// 为离线导入（图片文件夹 / ZIP / CBZ）分配不会与 E-Hentai 正数 GID 冲突的本地唯一 GID。
+    public func nextOfflineImportGID() async -> Int64 {
+        await ensureInitialQueueLoaded()
+        let minQueueGID = downloadQueue.map(\.gallery.gid).min() ?? 0
+        let minDatabaseGID = (try? EhDatabase.shared.getAllDownloads().map(\.gid).min()) ?? 0
+        let currentMin = min(minQueueGID, minDatabaseGID)
+        return currentMin < -1_000_000 ? currentMin - 1 : -1_000_001
+    }
+
+    /// 将已导入到本地下载目录的离线画廊直接登记为已完成任务，便于在下载页与阅读器中离线阅读。
+    public func registerImportedGallery(_ gallery: GalleryInfo, label: String? = nil) async throws {
+        await ensureInitialQueueLoaded()
+        let record = gallery.downloadRecord(state: Self.stateFinish, label: label)
+        try EhDatabase.shared.insertDownload(record)
+
+        var task = DownloadTask(gallery: gallery, label: label, state: Self.stateFinish)
+        task.downloadedPages = gallery.pages
+        if let existingIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gallery.gid }) {
+            downloadQueue[existingIndex] = task
+        } else {
+            downloadQueue.insert(task, at: 0)
+        }
+    }
+
+    /// Persist before publishing; preserve the active task and every task state.
+    public func reorderDownloads(moving ids: [Int64], before destination: Int64?) async throws {
+        await ensureInitialQueueLoaded()
+        try EhDatabase.shared.reorderDownloads(moving: ids, before: destination)
+        let ranks = Dictionary(uniqueKeysWithValues: try EhDatabase.shared.getAllDownloads()
+            .enumerated().map { ($0.element.gid, $0.offset) })
+        downloadQueue.sort { ranks[$0.gallery.gid, default: .max] < ranks[$1.gallery.gid, default: .max] }
+    }
+
+    /// 暂停下载（仅影响下载中或等待中的任务，不改写已完成或已失败状态）
     public func pauseDownload(gid: Int64) async {
         await ensureInitialQueueLoaded()
         if activeTask?.gallery.gid == gid {
@@ -169,7 +202,8 @@ public actor DownloadManager {
             await listener?.onDownloadPause(gid: gid, title: title)
             processQueue()
         }
-        if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) {
+        if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
+           downloadQueue[index].state == Self.stateDownload || downloadQueue[index].state == Self.stateWait {
             downloadQueue[index].state = Self.stateNone
             try? EhDatabase.shared.updateDownloadState(gid: gid, state: Self.stateNone)
         }
@@ -200,10 +234,11 @@ public actor DownloadManager {
         print("[DownloadManager] ⚠️ 所有下载已暂停（磁盘空间不足）")
     }
 
-    /// 恢复下载
+    /// 恢复下载（仅影响已暂停或失败任务，避免误重置已完成或正在下载的任务）
     public func resumeDownload(gid: Int64) async {
         await ensureInitialQueueLoaded()
-        if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) {
+        if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
+           DownloadTaskLifecycle.canResume(from: downloadQueue[index].state) {
             downloadQueue[index].state = Self.stateWait
             try? EhDatabase.shared.updateDownloadState(gid: gid, state: Self.stateWait)
             if !isRunning {

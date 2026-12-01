@@ -74,12 +74,16 @@ struct ZoomableImageView: UIViewRepresentable {
         // 双击缩放手势 (对齐 Android GalleryView 双击缩放)
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = context.coordinator
+        context.coordinator.doubleTapGesture = doubleTap
         scrollView.addGestureRecognizer(doubleTap)
 
-        // 单击手势 — 始终添加 (对齐 Android: 单击/双击互斥，由调用方根据位置判断区域动作)
+        // 单击手势 — 由 delegate 动态仲裁：左右边缘翻页区不等待双击超时（零延迟），
+        // 中间区域与放大状态下仍保持双击优先以支持顺畅缩放。
         let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         singleTap.numberOfTapsRequired = 1
-        singleTap.require(toFail: doubleTap)  // 双击优先: 必须等双击失败后才触发单击
+        singleTap.delegate = context.coordinator
+        context.coordinator.singleTapGesture = singleTap
         scrollView.addGestureRecognizer(singleTap)
 
         let pagePan = UIPanGestureRecognizer(
@@ -143,6 +147,8 @@ struct ZoomableImageView: UIViewRepresentable {
         weak var imageView: UIImageView?
         weak var scrollView: ZoomableScrollView?
         weak var pagePanGesture: UIPanGestureRecognizer?
+        weak var singleTapGesture: UITapGestureRecognizer?
+        weak var doubleTapGesture: UITapGestureRecognizer?
         var onSingleTap: ((CGPoint, CGSize) -> Void)?
         var onZoomChanged: ((Bool) -> Void)?
         var pageSwipeAnimationEnabled: Bool
@@ -173,23 +179,8 @@ struct ZoomableImageView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            // 始终钳制水平偏移，防止任何横向漂移/黑边 (对齐 Android GalleryView: 不允许水平越界)
-            let contentW = scrollView.contentSize.width
-            let boundsW = scrollView.bounds.width
-            guard contentW > 0 && boundsW > 0 else { return }
-
-            var targetX = scrollView.contentOffset.x
-            if contentW <= boundsW + 1 {
-                // 内容宽度 ≤ 视口: 锁定到居中位置，完全禁止水平移动
-                targetX = max(0, (contentW - boundsW) / 2)
-            } else {
-                // 内容宽度 > 视口 (放大时): 钳制到有效范围 [0, maxOffset]，防止过度滚动
-                let maxX = contentW - boundsW
-                targetX = min(max(0, targetX), maxX)
-            }
-            if abs(scrollView.contentOffset.x - targetX) > 0.1 {
-                scrollView.contentOffset.x = targetX
-            }
+            // 统一交由 ZoomableScrollView 带重入保护的钳制方法处理，避免旋转布局期间递归修改 contentOffset。
+            (scrollView as? ZoomableScrollView)?.clampHorizontalOffset()
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
@@ -397,6 +388,37 @@ struct ZoomableImageView: UIViewRepresentable {
             return (atLeftEdge && velocity.x > 0) || (atRightEdge && velocity.x < 0)
         }
 
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // 未放大时，左右 30% 边缘区专用于即时单击翻页，禁止双击手势拦截，
+            // 避免连续快速点击边缘翻页时误触发放大。
+            guard gestureRecognizer === doubleTapGesture, let scrollView else { return true }
+            let isAtMinZoom = scrollView.zoomScale <= scrollView.minimumZoomScale + 0.01
+            if isAtMinZoom && scrollView.bounds.width > 0 {
+                let relX = touch.location(in: scrollView).x / scrollView.bounds.width
+                if relX < 0.30 || relX > 0.70 {
+                    return false
+                }
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard gestureRecognizer === singleTapGesture,
+                  otherGestureRecognizer === doubleTapGesture,
+                  let scrollView else { return false }
+            let isAtMinZoom = scrollView.zoomScale <= scrollView.minimumZoomScale + 0.01
+            if isAtMinZoom && scrollView.bounds.width > 0 {
+                let relX = gestureRecognizer.location(in: scrollView).x / scrollView.bounds.width
+                if relX < 0.30 || relX > 0.70 {
+                    return false
+                }
+            }
+            return true
+        }
+
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
@@ -433,12 +455,17 @@ class ZoomableScrollView: UIScrollView {
     /// 是否需要在下次布局时应用起始位置
     var needsStartPositionApply = true
 
+    private var isInLayout = false
+
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0 else { return }
 
-        // 每次布局都钳制水平偏移，阻止 UIScrollView bounce 导致的横向黑边
-        clampHorizontalOffset()
+        isInLayout = true
+        defer {
+            isInLayout = false
+            clampHorizontalOffset()
+        }
 
         // 仅在 1x (未缩放) 且 bounds 发生变化时重新计算
         guard zoomScale <= minimumZoomScale + 0.01 else {
@@ -474,7 +501,7 @@ class ZoomableScrollView: UIScrollView {
         let scaledW = imgSize.width * fitScale
         let scaledH = imgSize.height * fitScale
 
-        // 设置 imageView 尺寸
+        // 先完成 imageView 与 contentSize 更新，再在 defer 中统一钳制一次偏移。
         imageView.frame = CGRect(x: 0, y: 0, width: scaledW, height: scaledH)
         contentSize = CGSize(width: scaledW, height: scaledH)
 
@@ -497,8 +524,11 @@ class ZoomableScrollView: UIScrollView {
         imageView.frame = f
     }
 
+    private var isClampingOffset = false
+
     /// 钳制水平偏移到有效范围，防止横向漂移/黑边 (对齐 Android: 图片不允许水平越界)
     func clampHorizontalOffset() {
+        guard !isClampingOffset, !isInLayout else { return }
         let contentW = contentSize.width
         let boundsW = bounds.width
         guard contentW > 0 && boundsW > 0 else { return }
@@ -513,7 +543,9 @@ class ZoomableScrollView: UIScrollView {
             targetX = min(max(0, targetX), maxX)
         }
         if abs(contentOffset.x - targetX) > 0.1 {
+            isClampingOffset = true
             contentOffset.x = targetX
+            isClampingOffset = false
         }
     }
 
@@ -610,9 +642,16 @@ struct ZoomableImageView: NSViewRepresentable {
     // scroll-wheel/swipe navigator instead of these UIKit callbacks.
     var onSwipeLeft: (() -> Void)?
     var onSwipeRight: (() -> Void)?
+    var onLongPress: ((NSPoint, NSView) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSingleTap: onSingleTap, onZoomChanged: onZoomChanged)
+        Coordinator(
+            onSingleTap: onSingleTap,
+            onZoomChanged: onZoomChanged,
+            onSwipeLeft: onSwipeLeft,
+            onSwipeRight: onSwipeRight,
+            onLongPress: onLongPress
+        )
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -623,6 +662,8 @@ struct ZoomableImageView: NSViewRepresentable {
         scrollView.minMagnification = 1.0
         scrollView.maxMagnification = 5.0
         scrollView.backgroundColor = .black
+        // 启用直接触摸与触控板事件，适配带触控屏的 MacBook Pro (ProLED XDR)
+        scrollView.allowedTouchTypes = [.direct, .indirect]
 
         let imageView = NSImageView(image: image)
         // The frame below is the target display size. `.scaleNone` keeps
@@ -634,16 +675,34 @@ struct ZoomableImageView: NSViewRepresentable {
         context.coordinator.scrollView = scrollView
         context.coordinator.scaleMode = scaleMode
 
-        // 单击手势
+        // 单击手势 — 左右边缘翻页区零延迟，中心与放大状态保留双击缩放
         let singleTap = NSClickGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         singleTap.numberOfClicksRequired = 1
+        singleTap.delegate = context.coordinator
+        context.coordinator.singleTapGesture = singleTap
         scrollView.addGestureRecognizer(singleTap)
 
-        // 双击手势
+        // 双击缩放手势
         let doubleTap = NSClickGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfClicksRequired = 2
-        singleTap.delaysPrimaryMouseButtonEvents = true
+        doubleTap.delegate = context.coordinator
+        context.coordinator.doubleTapGesture = doubleTap
         scrollView.addGestureRecognizer(doubleTap)
+
+        // 横向滑动翻页手势（对齐 iOS 触摸翻页体验：未放大或在放大边缘向外滑即可翻页）
+        let touchPan = NSPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTouchPan(_:)))
+        touchPan.delegate = context.coordinator
+        context.coordinator.touchPanGesture = touchPan
+        scrollView.addGestureRecognizer(touchPan)
+
+        // 长按手势（适配 MacBook Pro 触控屏：长按页面触发触感反馈并弹出图片操作菜单）
+        let longPress = NSPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.45
+        longPress.allowableMovement = 10
+        longPress.delaysPrimaryMouseButtonEvents = false
+        longPress.delegate = context.coordinator
+        context.coordinator.longPressGesture = longPress
+        scrollView.addGestureRecognizer(longPress)
 
         // 监听窗口 resize → 重新布局图片
         scrollView.postsFrameChangedNotifications = true
@@ -676,6 +735,9 @@ struct ZoomableImageView: NSViewRepresentable {
         context.coordinator.scaleMode = scaleMode
         context.coordinator.onSingleTap = onSingleTap
         context.coordinator.onZoomChanged = onZoomChanged
+        context.coordinator.onSwipeLeft = onSwipeLeft
+        context.coordinator.onSwipeRight = onSwipeRight
+        context.coordinator.onLongPress = onLongPress
         if needsLayout {
             Self.layoutImageStatic(in: scrollView, imageView: imageView, scaleMode: scaleMode)
             context.coordinator.lastViewSize = scrollView.contentView.bounds.size
@@ -718,17 +780,34 @@ struct ZoomableImageView: NSViewRepresentable {
         )
     }
 
-    class Coordinator: NSObject {
+    class Coordinator: NSObject, NSGestureRecognizerDelegate {
         weak var imageView: NSImageView?
         weak var scrollView: NSScrollView?
+        weak var singleTapGesture: NSClickGestureRecognizer?
+        weak var doubleTapGesture: NSClickGestureRecognizer?
+        weak var touchPanGesture: NSPanGestureRecognizer?
+        weak var longPressGesture: NSPressGestureRecognizer?
         var onSingleTap: ((CGPoint, CGSize) -> Void)?
         var onZoomChanged: ((Bool) -> Void)?
+        var onSwipeLeft: (() -> Void)?
+        var onSwipeRight: (() -> Void)?
+        var onLongPress: ((NSPoint, NSView) -> Void)?
         var scaleMode: ScaleMode = .fit
         var lastViewSize: CGSize = .zero
+        private var didTriggerSwipeInCurrentPan = false
 
-        init(onSingleTap: ((CGPoint, CGSize) -> Void)?, onZoomChanged: ((Bool) -> Void)?) {
+        init(
+            onSingleTap: ((CGPoint, CGSize) -> Void)?,
+            onZoomChanged: ((Bool) -> Void)?,
+            onSwipeLeft: (() -> Void)?,
+            onSwipeRight: (() -> Void)?,
+            onLongPress: ((NSPoint, NSView) -> Void)? = nil
+        ) {
             self.onSingleTap = onSingleTap
             self.onZoomChanged = onZoomChanged
+            self.onSwipeLeft = onSwipeLeft
+            self.onSwipeRight = onSwipeRight
+            self.onLongPress = onLongPress
         }
 
         deinit {
@@ -778,6 +857,88 @@ struct ZoomableImageView: NSViewRepresentable {
             // macOS 坐标原点在左下角，翻转 Y 轴以匹配 iOS (左上角原点)
             let flippedLocation = CGPoint(x: location.x, y: size.height - location.y)
             onSingleTap?(flippedLocation, size)
+        }
+
+        @objc func handleTouchPan(_ gesture: NSPanGestureRecognizer) {
+            guard let scrollView else { return }
+            switch gesture.state {
+            case .began:
+                didTriggerSwipeInCurrentPan = false
+            case .ended:
+                guard !didTriggerSwipeInCurrentPan else { return }
+                let translation = gesture.translation(in: scrollView)
+                let velocity = gesture.velocity(in: scrollView)
+                guard abs(translation.x) > abs(translation.y) * 1.15 else { return }
+                let threshold = max(48, scrollView.bounds.width * 0.14)
+                guard abs(translation.x) >= threshold || abs(velocity.x) >= 360 else { return }
+                didTriggerSwipeInCurrentPan = true
+                let direction = abs(translation.x) > 8 ? translation.x : velocity.x
+                if direction < 0 {
+                    onSwipeLeft?()
+                } else {
+                    onSwipeRight?()
+                }
+            default:
+                break
+            }
+        }
+
+        @objc func handleLongPress(_ gesture: NSPressGestureRecognizer) {
+            guard gesture.state == .began,
+                  let scrollView else { return }
+            let locationInView = gesture.location(in: scrollView)
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            if let onLongPress {
+                onLongPress(locationInView, scrollView)
+                return
+            }
+            guard let window = scrollView.window else { return }
+            let locationInWindow = scrollView.convert(locationInView, to: nil)
+            if let event = NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: locationInWindow,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1.0
+            ) {
+                scrollView.rightMouseDown(with: event)
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: NSGestureRecognizer) -> Bool {
+            guard let scrollView else { return true }
+            let isAtMinZoom = scrollView.magnification <= 1.05
+
+            if gestureRecognizer === doubleTapGesture, isAtMinZoom, scrollView.bounds.width > 0 {
+                // 未放大时，左右 30% 边缘区专用于即时单击翻页，禁止双击手势拦截。
+                let relX = gestureRecognizer.location(in: scrollView).x / scrollView.bounds.width
+                if relX < 0.30 || relX > 0.70 {
+                    return false
+                }
+            }
+
+            if gestureRecognizer === touchPanGesture {
+                guard (onSwipeLeft != nil || onSwipeRight != nil),
+                      let pan = gestureRecognizer as? NSPanGestureRecognizer else {
+                    return false
+                }
+                let velocity = pan.velocity(in: scrollView)
+                guard abs(velocity.x) > abs(velocity.y) * 1.15 else { return false }
+                if isAtMinZoom { return true }
+
+                // 放大状态下滑动到左右边缘继续向外滑时允许翻页（对齐 iOS）
+                let visibleRect = scrollView.documentVisibleRect
+                let docWidth = scrollView.documentView?.bounds.width ?? 0
+                let atLeftEdge = visibleRect.minX <= 2
+                let atRightEdge = visibleRect.maxX >= docWidth - 2
+                return (atLeftEdge && velocity.x > 0) || (atRightEdge && velocity.x < 0)
+            }
+
+            return true
         }
     }
 }

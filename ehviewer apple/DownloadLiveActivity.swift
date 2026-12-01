@@ -8,8 +8,8 @@ import ActivityKit
 import Foundation
 import EhSettings
 
-struct DownloadActivityAttributes: ActivityAttributes {
-    struct ContentState: Codable, Hashable {
+nonisolated struct DownloadActivityAttributes: ActivityAttributes {
+    nonisolated struct ContentState: Codable, Hashable, Sendable {
         var progress: Double
         var downloadedPages: Int
         var totalPages: Int
@@ -27,7 +27,7 @@ struct DownloadActivityAttributes: ActivityAttributes {
 final class DownloadLiveActivityManager {
     static let shared = DownloadLiveActivityManager()
 
-    private var currentActivity: Activity<DownloadActivityAttributes>?
+    private var currentActivityID: String?
     private var currentGID: Int64?
     private var lastUpdateTime: Date = .distantPast
     private var latestDownloaded = 0
@@ -37,14 +37,14 @@ final class DownloadLiveActivityManager {
 
     private init() {
         if let activity = Activity<DownloadActivityAttributes>.activities.first {
-            currentActivity = activity
+            currentActivityID = activity.id
             currentGID = activity.attributes.gid
         }
     }
 
     func startActivity(gid: Int64, title: String) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        if currentGID == gid, currentActivity != nil { return }
+        if currentGID == gid, currentActivityID != nil { return }
         endActivity()
 
         let attributes = DownloadActivityAttributes(gid: gid, title: title)
@@ -56,11 +56,12 @@ final class DownloadLiveActivityManager {
             statusText: AppLocalization.localized("正在下载")
         )
         do {
-            currentActivity = try Activity.request(
+            let activity = try Activity.request(
                 attributes: attributes,
                 content: .init(state: state, staleDate: .now.addingTimeInterval(90)),
                 pushType: nil
             )
+            currentActivityID = activity.id
             currentGID = gid
             lastUpdateTime = .distantPast
             latestDownloaded = 0
@@ -72,7 +73,7 @@ final class DownloadLiveActivityManager {
     }
 
     func updateProgress(gid: Int64, downloaded: Int, total: Int, speed: Int64) {
-        guard gid == currentGID, let activity = currentActivity else { return }
+        guard gid == currentGID, let activityID = currentActivityID else { return }
         latestDownloaded = downloaded
         latestTotal = total
 
@@ -89,15 +90,14 @@ final class DownloadLiveActivityManager {
         )
         guard state != lastPublishedState else { return }
         lastPublishedState = state
+        let staleDate = now.addingTimeInterval(90)
         Task {
-            await activity.update(
-                .init(state: state, staleDate: now.addingTimeInterval(90))
-            )
+            await Self.performUpdate(activityID: activityID, state: state, staleDate: staleDate)
         }
     }
 
     func finishActivity(gid: Int64, success: Bool) {
-        guard gid == currentGID, let activity = currentActivity else { return }
+        guard gid == currentGID, let activityID = currentActivityID else { return }
         let state = DownloadActivityAttributes.ContentState(
             progress: success ? 1 : (latestTotal > 0 ? Double(latestDownloaded) / Double(latestTotal) : 0),
             downloadedPages: success ? max(latestDownloaded, latestTotal) : latestDownloaded,
@@ -105,24 +105,59 @@ final class DownloadLiveActivityManager {
             speed: 0,
             statusText: AppLocalization.localized(success ? "下载完成" : "下载失败")
         )
-        currentActivity = nil
+        currentActivityID = nil
         currentGID = nil
         lastPublishedState = nil
+        let dismissAfterSeconds: TimeInterval? = success ? 8 : nil
         Task {
-            await activity.end(
-                .init(state: state, staleDate: nil),
-                dismissalPolicy: success ? .after(.now + 8) : .default
+            await Self.performEnd(
+                activityID: activityID,
+                state: state,
+                dismissAfterSeconds: dismissAfterSeconds
             )
         }
     }
 
     func endActivity(gid: Int64? = nil) {
         guard gid == nil || gid == currentGID else { return }
-        let activity = currentActivity
-        currentActivity = nil
+        let activityID = currentActivityID
+        currentActivityID = nil
         currentGID = nil
         lastPublishedState = nil
-        Task { await activity?.end(nil, dismissalPolicy: .immediate) }
+        guard let activityID else { return }
+        Task {
+            await Self.performEndImmediate(activityID: activityID)
+        }
+    }
+
+    private nonisolated static func performUpdate(
+        activityID: String,
+        state: DownloadActivityAttributes.ContentState,
+        staleDate: Date
+    ) async {
+        guard let activity = Activity<DownloadActivityAttributes>.activities.first(where: { $0.id == activityID }) else {
+            return
+        }
+        await activity.update(.init(state: state, staleDate: staleDate))
+    }
+
+    private nonisolated static func performEnd(
+        activityID: String,
+        state: DownloadActivityAttributes.ContentState,
+        dismissAfterSeconds: TimeInterval?
+    ) async {
+        guard let activity = Activity<DownloadActivityAttributes>.activities.first(where: { $0.id == activityID }) else {
+            return
+        }
+        let policy: ActivityUIDismissalPolicy = dismissAfterSeconds.map { .after(.now + $0) } ?? .default
+        await activity.end(.init(state: state, staleDate: nil), dismissalPolicy: policy)
+    }
+
+    private nonisolated static func performEndImmediate(activityID: String) async {
+        guard let activity = Activity<DownloadActivityAttributes>.activities.first(where: { $0.id == activityID }) else {
+            return
+        }
+        await activity.end(nil, dismissalPolicy: .immediate)
     }
 }
 #endif

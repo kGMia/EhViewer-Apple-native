@@ -73,355 +73,6 @@ extension EnvironmentValues {
 
 // MARK: - Edge-aware cover lighting
 
-/// 以线性 RGB 平均实际可见裁剪区域的边缘色，再转换回 sRGB。
-/// alpha 是依据亮度和色彩浓度计算的强度：过暗或接近灰色的边缘会更透明，
-/// 避免封面周围形成脏黑色光晕。
-private struct CoverGlowColor: Equatable, Sendable {
-    let red: Double
-    let green: Double
-    let blue: Double
-    let alpha: Double
-
-    var color: Color {
-        Color(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
-    }
-
-    var luminance: Double {
-        0.2126 * red + 0.7152 * green + 0.0722 * blue
-    }
-
-    static func average(_ colors: CoverGlowColor...) -> CoverGlowColor {
-        guard !colors.isEmpty else {
-            return CoverGlowColor(red: 0, green: 0, blue: 0, alpha: 0)
-        }
-        let count = Double(colors.count)
-        return CoverGlowColor(
-            red: colors.reduce(0) { $0 + $1.red } / count,
-            green: colors.reduce(0) { $0 + $1.green } / count,
-            blue: colors.reduce(0) { $0 + $1.blue } / count,
-            alpha: colors.reduce(0) { $0 + $1.alpha } / count
-        )
-    }
-
-    /// 浅色背景会吞掉高明度反射。保持色相的同时压低极亮中间调、提高
-    /// 淡色的饱和度，使彩色光晕可见；深色边缘则保留其自然暗度。
-    func adaptedForLightBackground() -> CoverGlowColor {
-        let sourceLuminance = luminance
-        let saturationGain = sourceLuminance > 0.58 ? 1.55 : 1.18
-        var adjustedRed = sourceLuminance + (red - sourceLuminance) * saturationGain
-        var adjustedGreen = sourceLuminance + (green - sourceLuminance) * saturationGain
-        var adjustedBlue = sourceLuminance + (blue - sourceLuminance) * saturationGain
-
-        if sourceLuminance > 0.72 {
-            let adjustedLuminance = 0.2126 * adjustedRed
-                + 0.7152 * adjustedGreen
-                + 0.0722 * adjustedBlue
-            let scale = 0.78 / max(adjustedLuminance, 0.001)
-            adjustedRed *= scale
-            adjustedGreen *= scale
-            adjustedBlue *= scale
-        }
-
-        return CoverGlowColor(
-            red: min(1, max(0, adjustedRed)),
-            green: min(1, max(0, adjustedGreen)),
-            blue: min(1, max(0, adjustedBlue)),
-            alpha: sourceLuminance > 0.58 ? max(alpha, 0.78) : max(0.46, alpha * 0.72)
-        )
-    }
-}
-
-private struct CoverGlowPalette: Equatable, Sendable {
-    let topLeading: CoverGlowColor
-    let top: CoverGlowColor
-    let topTrailing: CoverGlowColor
-    let leading: CoverGlowColor
-    let trailing: CoverGlowColor
-    let bottomLeading: CoverGlowColor
-    let bottom: CoverGlowColor
-    let bottomTrailing: CoverGlowColor
-
-    var averageColor: CoverGlowColor {
-        CoverGlowColor.average(
-            topLeading, top, topTrailing, leading,
-            trailing, bottomLeading, bottom, bottomTrailing
-        )
-    }
-
-    func adaptedForLightBackground() -> CoverGlowPalette {
-        CoverGlowPalette(
-            topLeading: topLeading.adaptedForLightBackground(),
-            top: top.adaptedForLightBackground(),
-            topTrailing: topTrailing.adaptedForLightBackground(),
-            leading: leading.adaptedForLightBackground(),
-            trailing: trailing.adaptedForLightBackground(),
-            bottomLeading: bottomLeading.adaptedForLightBackground(),
-            bottom: bottom.adaptedForLightBackground(),
-            bottomTrailing: bottomTrailing.adaptedForLightBackground()
-        )
-    }
-}
-
-private struct SendableCGImage: @unchecked Sendable {
-    let value: CGImage
-}
-
-/// 封面按压只改变已合成的图层变换，不重新采样 MeshGradient；
-/// 因此封面与泛光会一起弹性收缩，不会增加解码/模糊负担。
-private struct ElasticCoverButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1)
-            .brightness(configuration.isPressed ? -0.025 : 0)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.66),
-                value: configuration.isPressed
-            )
-    }
-}
-
-/// 同一封面会同时参与完整与紧凑标题过渡；缓存和合并采样任务，避免滚动时
-/// 对同一张位图重复创建颜色空间和像素缓冲区。
-private actor CoverGlowPaletteCache {
-    static let shared = CoverGlowPaletteCache()
-
-    private var values: [String: CoverGlowPalette] = [:]
-    private var insertionOrder: [String] = []
-    private var inFlight: [String: Task<CoverGlowPalette?, Never>] = [:]
-    private let countLimit = 80
-
-    func palette(
-        for key: String,
-        image: SendableCGImage,
-        targetAspect: CGFloat
-    ) async -> CoverGlowPalette? {
-        if let cached = values[key] { return cached }
-        if let task = inFlight[key] { return await task.value }
-
-        let task = Task.detached(priority: .utility) {
-            CoverEdgeSampler.sample(image.value, targetAspect: targetAspect)
-        }
-        inFlight[key] = task
-        let palette = await task.value
-        inFlight[key] = nil
-
-        if let palette {
-            if values.count >= countLimit, let oldest = insertionOrder.first {
-                insertionOrder.removeFirst()
-                values[oldest] = nil
-            }
-            values[key] = palette
-            insertionOrder.append(key)
-        }
-        return palette
-    }
-}
-
-private enum CoverEdgeSampler {
-    private enum EdgeRegion {
-        case topLeading, top, topTrailing
-        case leading, trailing
-        case bottomLeading, bottom, bottomTrailing
-    }
-
-    nonisolated static func sample(_ image: CGImage, targetAspect: CGFloat) -> CoverGlowPalette? {
-        guard image.width > 1, image.height > 1, targetAspect > 0 else { return nil }
-
-        let crop = aspectFillCropRect(
-            imageSize: CGSize(width: image.width, height: image.height),
-            targetAspect: targetAspect
-        ).integral.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard crop.width > 1, crop.height > 1,
-              let cropped = image.cropping(to: crop) else { return nil }
-
-        // 只需一张很小的 sRGB 位图即可稳定取得色彩；先裁剪再降采样，确保
-        // 得到的是屏幕上真正显示的边缘，而不是被 aspectFill 隐藏的像素。
-        let sampleWidth = 48
-        let sampleHeight = max(32, min(96, Int((CGFloat(sampleWidth) / targetAspect).rounded())))
-        let bytesPerRow = sampleWidth * 4
-        var pixels = [UInt8](repeating: 0, count: bytesPerRow * sampleHeight)
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-
-        let drewImage = pixels.withUnsafeMutableBytes { bytes -> Bool in
-            guard let baseAddress = bytes.baseAddress,
-                  let context = CGContext(
-                    data: baseAddress,
-                    width: sampleWidth,
-                    height: sampleHeight,
-                    bitsPerComponent: 8,
-                    bytesPerRow: bytesPerRow,
-                    space: colorSpace,
-                    // 明确固定为 RGBA 字节顺序。仅指定 premultipliedLast 时，
-                    // 在小端 CPU 上可能以不同内存顺序读取，造成红蓝通道偏差。
-                    bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
-                        | CGImageAlphaInfo.premultipliedLast.rawValue
-                  ) else { return false }
-            context.interpolationQuality = .medium
-            // CGBitmapContext 的首行与 CGImage 首行一致。额外的垂直翻转会把
-            // 封面顶部颜色错误地分配给底部泛光，因此直接按原始行序绘制。
-            context.draw(cropped, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
-            return true
-        }
-        guard drewImage else { return nil }
-
-        return CoverGlowPalette(
-            topLeading: average(region: .topLeading, pixels: pixels, width: sampleWidth, height: sampleHeight),
-            top: average(region: .top, pixels: pixels, width: sampleWidth, height: sampleHeight),
-            topTrailing: average(region: .topTrailing, pixels: pixels, width: sampleWidth, height: sampleHeight),
-            leading: average(region: .leading, pixels: pixels, width: sampleWidth, height: sampleHeight),
-            trailing: average(region: .trailing, pixels: pixels, width: sampleWidth, height: sampleHeight),
-            bottomLeading: average(region: .bottomLeading, pixels: pixels, width: sampleWidth, height: sampleHeight),
-            bottom: average(region: .bottom, pixels: pixels, width: sampleWidth, height: sampleHeight),
-            bottomTrailing: average(region: .bottomTrailing, pixels: pixels, width: sampleWidth, height: sampleHeight)
-        )
-    }
-
-    nonisolated static func aspectFillCropRect(imageSize: CGSize, targetAspect: CGFloat) -> CGRect {
-        guard imageSize.width > 0, imageSize.height > 0, targetAspect > 0 else { return .zero }
-        let sourceAspect = imageSize.width / imageSize.height
-        if sourceAspect > targetAspect {
-            let cropWidth = imageSize.height * targetAspect
-            return CGRect(
-                x: (imageSize.width - cropWidth) / 2,
-                y: 0,
-                width: cropWidth,
-                height: imageSize.height
-            )
-        }
-        let cropHeight = imageSize.width / targetAspect
-        return CGRect(
-            x: 0,
-            y: (imageSize.height - cropHeight) / 2,
-            width: imageSize.width,
-            height: cropHeight
-        )
-    }
-
-    nonisolated private static func average(
-        region: EdgeRegion,
-        pixels: [UInt8],
-        width: Int,
-        height: Int
-    ) -> CoverGlowColor {
-        let thickness = max(2, min(width, height) / 14)
-        let firstX = width / 3
-        let secondX = width * 2 / 3
-        let firstY = height / 3
-        let secondY = height * 2 / 3
-
-        var linearRed = 0.0
-        var linearGreen = 0.0
-        var linearBlue = 0.0
-        var totalWeight = 0.0
-        for y in 0..<height {
-            for x in 0..<width where includes(
-                x: x,
-                y: y,
-                region: region,
-                thickness: thickness,
-                firstX: firstX,
-                secondX: secondX,
-                firstY: firstY,
-                secondY: secondY,
-                width: width,
-                height: height
-            ) {
-                let offset = (y * width + x) * 4
-                let alpha = Double(pixels[offset + 3]) / 255
-                guard alpha > 0.01 else { continue }
-                // CGContext 输出预乘 alpha；先还原通道再在线性光空间加权。
-                let red = min(1, Double(pixels[offset]) / 255 / alpha)
-                let green = min(1, Double(pixels[offset + 1]) / 255 / alpha)
-                let blue = min(1, Double(pixels[offset + 2]) / 255 / alpha)
-                linearRed += linearize(red) * alpha
-                linearGreen += linearize(green) * alpha
-                linearBlue += linearize(blue) * alpha
-                totalWeight += alpha
-            }
-        }
-        guard totalWeight > 0 else {
-            return CoverGlowColor(red: 0, green: 0, blue: 0, alpha: 0)
-        }
-
-        var red = encode(linearRed / totalWeight)
-        var green = encode(linearGreen / totalWeight)
-        var blue = encode(linearBlue / totalWeight)
-        let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
-        let maximum = max(red, green, blue)
-        let minimum = min(red, green, blue)
-        let chroma = maximum - minimum
-
-        // 反射光应保留物体本来的色相，只做轻微饱和度补偿与中间调校正。
-        // 过强的饱和/伽马会使综合色偏色，尤其容易把肤色推向橙红。
-        let saturationGain = 1.12
-        red = pow(clamp(luminance + (red - luminance) * saturationGain), 0.96)
-        green = pow(clamp(luminance + (green - luminance) * saturationGain), 0.96)
-        blue = pow(clamp(luminance + (blue - luminance) * saturationGain), 0.96)
-
-        let brightnessWeight = 0.22 + 0.78 * smoothstep(0.035, 0.52, luminance)
-        let colorWeight = 0.62 + 0.38 * smoothstep(0.02, 0.28, chroma)
-        return CoverGlowColor(
-            red: clamp(red),
-            green: clamp(green),
-            blue: clamp(blue),
-            alpha: clamp(brightnessWeight * colorWeight)
-        )
-    }
-
-    nonisolated private static func includes(
-        x: Int,
-        y: Int,
-        region: EdgeRegion,
-        thickness: Int,
-        firstX: Int,
-        secondX: Int,
-        firstY: Int,
-        secondY: Int,
-        width: Int,
-        height: Int
-    ) -> Bool {
-        switch region {
-        case .topLeading:
-            return (y < thickness && x < firstX) || (x < thickness && y < firstY)
-        case .top:
-            return y < thickness && x >= firstX && x < secondX
-        case .topTrailing:
-            return (y < thickness && x >= secondX) || (x >= width - thickness && y < firstY)
-        case .leading:
-            return x < thickness && y >= firstY && y < secondY
-        case .trailing:
-            return x >= width - thickness && y >= firstY && y < secondY
-        case .bottomLeading:
-            return (y >= height - thickness && x < firstX)
-                || (x < thickness && y >= secondY)
-        case .bottom:
-            return y >= height - thickness && x >= firstX && x < secondX
-        case .bottomTrailing:
-            return (y >= height - thickness && x >= secondX)
-                || (x >= width - thickness && y >= secondY)
-        }
-    }
-
-    nonisolated private static func linearize(_ value: Double) -> Double {
-        value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-    }
-
-    nonisolated private static func encode(_ value: Double) -> Double {
-        value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1 / 2.4) - 0.055
-    }
-
-    nonisolated private static func smoothstep(_ lower: Double, _ upper: Double, _ value: Double) -> Double {
-        let t = clamp((value - lower) / (upper - lower))
-        return t * t * (3 - 2 * t)
-    }
-
-    nonisolated private static func clamp(_ value: Double) -> Double {
-        min(1, max(0, value))
-    }
-}
-
 struct GalleryCommandActions {
     let read: () -> Void
     let download: () -> Void
@@ -518,6 +169,7 @@ struct GalleryDetailView: View {
 
     var body: some View {
         detailScroll
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(
@@ -546,10 +198,13 @@ struct GalleryDetailView: View {
             isCompactHeaderVisible = false
             coverGlowPalette = nil
             coverGlowSamplingKey = nil
-            async let detailLoad: Void = vm.loadDetail(gid: loadingGID, token: gallery.token)
+            // Detail owns the critical path. My Tags and Spotlight used to
+            // compete with its first network request and delayed presentation.
+            await vm.loadDetail(gid: loadingGID, token: gallery.token)
+            guard !Task.isCancelled else { return }
             async let tagLoad: Void = vm.loadMyTags()
-            _ = await (detailLoad, tagLoad)
-            await SystemGalleryIntegration.index(vm.detail?.info ?? gallery)
+            async let indexing: Void = SystemGalleryIntegration.index(vm.detail?.info ?? gallery)
+            _ = await (tagLoad, indexing)
         }
         .userActivity(SystemGalleryIntegration.activityType, isActive: true) { activity in
             SystemGalleryIntegration.configure(activity, gallery: vm.detail?.info ?? gallery)
@@ -619,12 +274,91 @@ struct GalleryDetailView: View {
     }
 
     private var detailScroll: some View {
-        ScrollView {
+        #if os(iOS)
+        GeometryReader { proxy in
+            let activeDivision: CGRect? = {
+                if #available(iOS 27.1, *),
+                   let division = proxy.reservedRegions(kind: .division).first(where: {
+                       $0.isActive && $0.frame.width > 0 && $0.frame.height > 0
+                   }) {
+                    return division.frame
+                }
+                return nil
+            }()
+
+            if let division = activeDivision,
+               division.height > division.width,
+               division.minX >= 220,
+               proxy.size.width - division.maxX >= 220 {
+                // 半开竖折（书本姿态且详情页跨铰链展示）：左侧封面与操作栏，右侧标签/评论/预览。
+                HStack(spacing: 0) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            headerSection
+                            Divider()
+                            actionBar
+                        }
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .frame(width: max(240, division.minX))
+
+                    ZStack {
+                        Color.clear.frame(width: max(1, division.width))
+                        Divider()
+                    }
+                    .frame(width: max(1, division.width))
+
+                    ScrollView {
+                        detailContent
+                            .padding(.horizontal, portraitTabletContentInset)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if let division = activeDivision,
+                      division.width > division.height,
+                      division.minY >= 160,
+                      proxy.size.height - division.maxY >= 160 {
+                // 半开横折（笔记本/桌面姿态）：上半屏固定封面与操作栏，下半屏滚动标签/评论/预览。
+                VStack(spacing: 0) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            headerSection
+                            Divider()
+                            actionBar
+                        }
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .frame(height: max(200, division.minY))
+
+                    ZStack {
+                        Color.clear.frame(height: max(1, division.height))
+                        Divider()
+                    }
+                    .frame(height: max(1, division.height))
+
+                    ScrollView {
+                        detailContent
+                            .padding(.horizontal, portraitTabletContentInset)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                standardDetailScroll
+            }
+        }
+        #else
+        standardDetailScroll
+        #endif
+    }
+
+    private var standardDetailScroll: some View {
+        DetailCompactHeaderScrollContainer(
+            resetID: gallery.gid,
+            reduceMotion: reduceMotion
+        ) {
             VStack(alignment: .leading, spacing: 0) {
-                // The expanded header participates in normal scroll layout.
-                // Only the compact replacement is overlaid after this section
-                // has mostly left the viewport, avoiding a dynamic-height
-                // feedback loop between contentOffset and pinned content.
                 headerSection
                 Divider()
                 actionBar
@@ -632,32 +366,9 @@ struct GalleryDetailView: View {
                 detailContent
                     .padding(.horizontal, portraitTabletContentInset)
             }
+        } compactHeader: {
+            compactHeader
         }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            // macOS reports the untouched content offset above zero by the
-            // transparent titlebar/safe-area inset. Normalize that baseline so
-            // the collapse distance reflects the user's actual scrolling. The UI
-            // only needs the threshold state, not a mutation for every scroll pixel.
-            max(0, geometry.contentOffset.y + geometry.contentInsets.top) >= 240
-        } action: { _, isVisible in
-            isCompactHeaderVisible = isVisible
-        }
-        .overlay(alignment: .top) {
-            if isCompactHeaderVisible {
-                compactHeader
-                    .background {
-                        Rectangle()
-                            .fill(.clear)
-                            .glassEffect(.regular, in: .rect(cornerRadius: 0))
-                            // Paint through the transparent titlebar/safe-area
-                            // without shifting the compact header's controls.
-                            .ignoresSafeArea(.container, edges: .top)
-                    }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(10)
-            }
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isCompactHeaderVisible)
     }
 
     private var portraitTabletContentInset: CGFloat {
@@ -799,16 +510,17 @@ struct GalleryDetailView: View {
                                 Task { await vm.startDownload(gallery: gallery) }
                             }
                         }
-                        ShareLink(item: GalleryActionService.shared.galleryURL(
+                        GalleryShareLink(urlString: GalleryActionService.shared.galleryURL(
                             gid: gallery.gid,
                             token: gallery.token
-                        )) {
+                        ), title: gallery.suitableTitle(preferJpn: AppSettings.shared.showJpnTitle)) {
                             Image(systemName: "square.and.arrow.up")
-                                .frame(width: 27, height: 27)
+                                .frame(width: compactActionSize, height: compactActionSize)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .help("分享")
+                        .accessibilityLabel("分享")
                     }
                 }
                 .padding(.top, 2)
@@ -821,6 +533,14 @@ struct GalleryDetailView: View {
         .frame(minHeight: 108)
     }
 
+    private var compactActionSize: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        27
+        #endif
+    }
+
     private func compactActionButton(
         icon: String,
         help: String,
@@ -828,11 +548,12 @@ struct GalleryDetailView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .frame(width: 27, height: 27)
+                .frame(width: compactActionSize, height: compactActionSize)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(AppLocalization.localized(help))
     }
 
     @ViewBuilder
@@ -972,7 +693,6 @@ struct GalleryDetailView: View {
         }
         // 为扩散层预留真实绘制空间，避免外沿被父布局过早裁切。
         .frame(width: width * 1.96, height: height * 1.70)
-        .compositingGroup()
 
         return Button {
             Haptics.tap()
@@ -1020,29 +740,31 @@ struct GalleryDetailView: View {
                 .blur(radius: max(5, width * 0.105))
                 .opacity(strength * nearOpacity)
         }
-        .compositingGroup()
+        .drawingGroup()
         .allowsHitTesting(false)
     }
 
-    /// 3×3 连续色场的八个边界节点与八个局部采样区域完全一致。
-    /// 当四边同为白色时，整个场严格为均匀白色；不同颜色时由 MeshGradient
-    /// 在内部平滑插值，再由统一轮廓模糊自然扩散到背景。
-    private func coverLightField(_ palette: CoverGlowPalette) -> MeshGradient {
-        let center = palette.averageColor
-
-        return MeshGradient(
-            width: 3,
-            height: 3,
-            points: [
-                SIMD2<Float>(0, 0), SIMD2<Float>(0.5, 0), SIMD2<Float>(1, 0),
-                SIMD2<Float>(0, 0.5), SIMD2<Float>(0.5, 0.5), SIMD2<Float>(1, 0.5),
-                SIMD2<Float>(0, 1), SIMD2<Float>(0.5, 1), SIMD2<Float>(1, 1),
-            ],
+    /// The cover hides the centre of this field, so a conic interpolation can
+    /// map every sampled edge directly to the corresponding outer direction.
+    /// Unlike MeshGradient this uses the system's long-established gradient
+    /// pipeline and avoids compiling a mesh shader during the first detail
+    /// presentation.
+    private func coverLightField(_ palette: CoverGlowPalette) -> AngularGradient {
+        AngularGradient(
             colors: [
-                palette.topLeading.color, palette.top.color, palette.topTrailing.color,
-                palette.leading.color, center.color, palette.trailing.color,
-                palette.bottomLeading.color, palette.bottom.color, palette.bottomTrailing.color,
-            ]
+                palette.trailing.color,
+                palette.bottomTrailing.color,
+                palette.bottom.color,
+                palette.bottomLeading.color,
+                palette.leading.color,
+                palette.topLeading.color,
+                palette.top.color,
+                palette.topTrailing.color,
+                palette.trailing.color,
+            ],
+            center: .center,
+            startAngle: .degrees(0),
+            endAngle: .degrees(360)
         )
     }
 
@@ -1264,10 +986,10 @@ struct GalleryDetailView: View {
                 }
             }
             Divider().frame(height: 32)
-            ShareLink(item: GalleryActionService.shared.galleryURL(
+            GalleryShareLink(urlString: GalleryActionService.shared.galleryURL(
                 gid: gallery.gid,
                 token: gallery.token
-            )) {
+            ), title: gallery.suitableTitle(preferJpn: AppSettings.shared.showJpnTitle)) {
                 actionButtonLabel(icon: "square.and.arrow.up", title: AppLocalization.localized("分享"))
             }
             .buttonStyle(.plain)
@@ -1610,7 +1332,9 @@ struct GalleryDetailView: View {
             LazyVGrid(columns: columns, spacing: 12) {
                 switch previewSet {
                 case .large(let items):
-                    ForEach(items.sorted(by: { $0.position < $1.position }), id: \.position) { preview in
+                    let orderedLarge = items.indices.dropFirst().allSatisfy({ items[$0 - 1].position <= items[$0].position })
+                        ? items : items.sorted(by: { $0.position < $1.position })
+                    ForEach(orderedLarge, id: \.position) { preview in
                         VStack(spacing: 4) {
                             OriginalRatioPreviewImage(
                                 url: URL(string: preview.imageUrl),
@@ -1638,12 +1362,14 @@ struct GalleryDetailView: View {
                         )
                     }
                 case .normal(let items):
-                    ForEach(items.sorted(by: { $0.position < $1.position }), id: \.position) { preview in
+                    let orderedNormal = items.indices.dropFirst().allSatisfy({ items[$0 - 1].position <= items[$0].position })
+                        ? items : items.sorted(by: { $0.position < $1.position })
+                    ForEach(orderedNormal, id: \.position) { preview in
                         VStack(spacing: 4) {
-                            SpritePreviewView(preview: preview)
+                            SpritePreviewView(preview: preview, contentMode: .fit)
                                 .frame(
                                     width: previewWidth,
-                                    height: previewWidth / preview.previewAspectRatio
+                                    height: PreviewThumbnailLayout.height(width: previewWidth, aspectRatio: preview.previewAspectRatio)
                                 )
                                 .clipShape(RoundedRectangle(cornerRadius: 4))
                                 .onTapGesture {
@@ -1807,7 +1533,8 @@ struct GalleryDetailView: View {
                         token: token,
                         totalPages: previewPages,
                         galleryPages: galleryPages,
-                        initialPreviewSet: previewSet
+                        initialPreviewSet: previewSet,
+                        onClose: { auxiliaryRoute = nil }
                     )
 
                 case let .comments(gid, token, apiUid, apiKey, comments, hasMore):
@@ -1824,23 +1551,6 @@ struct GalleryDetailView: View {
                 }
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if case .previews = route {
-                Button {
-                    auxiliaryRoute = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                .padding(16)
-                .help("关闭")
-            }
-        }
         .frame(
             minWidth: isPreviews ? min(720, previewWidth) : 620,
             idealWidth: isPreviews ? previewWidth : 720,
@@ -1851,997 +1561,41 @@ struct GalleryDetailView: View {
     #endif
 }
 
-// MARK: - ViewModel
-
-@MainActor
-/// 阅读器启动参数 — 使用 item: 绑定确保每次打开阅读器都创建全新视图
-struct ReaderLaunchItem: Identifiable {
-    let id = UUID()  // 每次启动生成新 ID，保证 SwiftUI 创建新视图
-    let gid: Int64
-    let token: String
-    let pages: Int
-    let previewSet: PreviewSet?
-    let initialPage: Int?
-}
-
-@MainActor @Observable
-class GalleryDetailViewModel {
-    var isLoading = false
-    var errorMessage: String?
-    var tagErrorMessage: String?
-    var detail: GalleryDetail?
-    var isFavorited = false
-    var downloadState: Int = DownloadManager.stateInvalid
-    /// 阅读器启动项 — 非 nil 时弹出阅读器 (item: 绑定确保视图完全重建)
-    var readerLaunchItem: ReaderLaunchItem? = nil
-    var displayRating: Float?
-    var isLoadingComments = false
-    /// Perf P0-5: 一次性读取阅读进度，避免 body 中读 UserDefaults
-    var hasReadingProgress = false
-    /// Perf P0-4: 预处理后的评论 (HTML 已剥离，避免 body 中执行 regex)
-    var processedComments: [ProcessedComment] = []
-    /// 当前站点“我的标签”，用于详情页的低对比度主题色提示。
-    var myTagNames: Set<String> = []
-    /// 正在提交的标签。Set 同时防止重复点击造成相互抵消的请求。
-    var updatingTags: Set<String> = []
-    var isUpdatingTags: Bool { !updatingTags.isEmpty }
-    /// Fix F3-4: 下载状态轮询任务
-    @ObservationIgnored
-    var downloadPollingTask: Task<Void, Never>?
-    /// 每次详情加载的唯一代次。页面切换会使旧请求失去写入资格，即使底层
-    /// URLSession 或解析阶段没有及时响应取消也不会污染新页面。
-    @ObservationIgnored
-    private var detailLoadGeneration = UUID()
-
-    private static var cachedMyTagSite: EhSite?
-    private static var cachedMyTagNames: Set<String> = []
-    private static var cachedMyTagDate: Date?
-
-    // MARK: - Processed Comment (Perf P0-4)
-
-    /// 预处理后的评论结构体 — 在 loadDetail 成功后后台计算
-    struct ProcessedComment: Identifiable {
-        let id: Int64
-        let user: String
-        let time: Date
-        let score: Int
-        let attributedBody: AttributedString
-    }
-
-    /// 预编译正则 (避免每次调用都重新编译)
-    private static let htmlTagRegex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: "<[^>]+>", options: [])
-    }()
-
-    /// 从 HTML 中剥离标签 — 使用预编译正则
-    private static func stripHTML(_ html: String) -> String {
-        guard let regex = htmlTagRegex else {
-            return html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-        }
-        let range = NSRange(html.startIndex..., in: html)
-        return regex.stringByReplacingMatches(in: html, options: [], range: range, withTemplate: "")
-    }
-
-    // 从 GalleryDetail 导出的便捷属性
-    var tags: [GalleryTagGroup] { detail?.tags ?? [] }
-    var previewSet: PreviewSet? { detail?.previewSet }
-    var previewPages: Int { detail?.previewPages ?? 0 }
-    var comments: [GalleryComment] { detail?.comments.comments ?? [] }
-    var hasMoreComments: Bool { detail?.comments.hasMore ?? false }
-    var totalCommentsText: String {
-        let count = comments.count
-        if hasMoreComments {
-            return "\(count)+"
-        }
-        return "\(count)"
-    }
-    var language: String? { detail?.language }
-    var size: String? { detail?.size }
-    var favoriteCount: Int { detail?.favoriteCount ?? 0 }
-    var canRate: Bool { detail?.apiUid ?? -1 > 0 && !(detail?.apiKey.isEmpty ?? true) }
-
-    deinit {
-        downloadPollingTask?.cancel()
-    }
-
-    /// 重置所有状态，准备加载新画廊 (修复 SwiftUI 视图复用导致显示旧数据的问题)
-    func reset() {
-        detailLoadGeneration = UUID()
-        downloadPollingTask?.cancel()
-        downloadPollingTask = nil
-        isLoading = false
-        errorMessage = nil
-        tagErrorMessage = nil
-        detail = nil
-        isFavorited = false
-        downloadState = DownloadManager.stateInvalid
-        readerLaunchItem = nil
-        displayRating = nil
-        isLoadingComments = false
-        hasReadingProgress = false
-        processedComments = []
-        myTagNames = []
-        updatingTags = []
-    }
-
-    func loadMyTags() async {
-        let site = AppSettings.shared.gallerySite
-        if Self.cachedMyTagSite == site,
-           let cachedDate = Self.cachedMyTagDate,
-           Date().timeIntervalSince(cachedDate) < 600 {
-            myTagNames = Self.cachedMyTagNames
-            return
-        }
-
-        do {
-            let list = try await EhAPI.shared.getWatchedList(url: EhURL.myTagsUrl(for: site))
-            let names = Set(list.userTags.compactMap { Self.canonicalTag($0.tagName) })
-            // Do not cache an empty parse. It can mean an expired session or a
-            // server markup change, and caching it made highlighting appear
-            // permanently broken for the remainder of the session.
-            if !names.isEmpty {
-                Self.cachedMyTagSite = site
-                Self.cachedMyTagNames = names
-                Self.cachedMyTagDate = Date()
-            }
-            myTagNames = names
-        } catch {
-            // 标签高亮是辅助信息；请求失败不应覆盖详情加载错误或阻断页面。
-            myTagNames = []
-        }
-    }
-
-    func isMyTag(_ fullTag: String) -> Bool {
-        guard let normalized = Self.canonicalTag(fullTag) else { return false }
-        if myTagNames.contains(normalized) { return true }
-        let tagOnly = normalized.split(separator: ":", maxSplits: 1).last.map(String.init) ?? normalized
-        return myTagNames.contains(tagOnly)
-    }
-
-    func tagVoteStatus(_ fullTag: String) -> GalleryTagVoteStatus {
-        let components = fullTag.split(separator: ":", maxSplits: 1)
-        guard components.count == 2 else { return .none }
-        let namespace = String(components[0])
-        let tag = String(components[1])
-        guard let group = tags.first(where: {
-            $0.groupName.localizedCaseInsensitiveCompare(namespace) == .orderedSame
-        }) else {
-            return .none
-        }
-
-        if let metadata = group.metadata[tag] {
-            return metadata.vote
-        }
-        return group.metadata.first(where: {
-            $0.key.localizedCaseInsensitiveCompare(tag) == .orderedSame
-        })?.value.vote ?? .none
-    }
-
-    func isUpdatingTag(_ fullTag: String) -> Bool {
-        updatingTags.contains(fullTag.lowercased())
-    }
-
-    /// My Tags may expose either a full namespace (`female:tag`) or the search
-    /// prefix form (`f:"tag$"`). Convert both into the same representation as
-    /// GalleryDetailParser before comparing them.
-    static func canonicalTag(_ rawTag: String) -> String? {
-        var value = rawTag
-            .replacingOccurrences(of: "\u{00a0}", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard !value.isEmpty else { return nil }
-
-        let prefixNamespaces = [
-            "a": "artist", "cos": "cosplayer", "c": "character",
-            "f": "female", "g": "group", "l": "language",
-            "m": "male", "x": "mixed", "o": "other",
-            "p": "parody", "r": "reclass", "n": "rows"
-        ]
-
-        let components = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-        if components.count == 2 {
-            let rawNamespace = String(components[0]).trimmingCharacters(in: .whitespaces)
-            let namespace = prefixNamespaces[rawNamespace] ?? rawNamespace
-            value = String(components[1])
-            value = cleanTagName(value)
-            guard !namespace.isEmpty, !value.isEmpty else { return nil }
-            return "\(namespace):\(value)"
-        }
-
-        value = cleanTagName(value)
-        return value.isEmpty ? nil : value
-    }
-
-    private static func cleanTagName(_ rawValue: String) -> String {
-        var value = rawValue
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-        if value.hasSuffix("$") { value.removeLast() }
-        value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
-        return value
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-    }
-
-    func loadDetail(gid: Int64, token: String) async {
-        guard !isLoading else { return }
-        let generation = UUID()
-        detailLoadGeneration = generation
-        let performanceInterval = PerformanceDiagnostics.begin("GalleryDetailLoad")
-        defer { performanceInterval.end() }
-
-        isLoading = true
-        errorMessage = nil
-
-        // 1) 先查内存缓存 (对标 Android: EhApplication.getGalleryDetailCache().get(gid))
-        if let cached = GalleryCache.shared.getDetail(gid: gid) {
-            // 查询下载状态 (对齐 Android: DownloadManager 状态查询)
-            let dlState = await DownloadManager.shared.getTaskState(gid: gid)
-            guard isCurrentDetailLoad(generation) else { return }
-            self.detail = cached
-            self.isFavorited = cached.isFavorited
-            self.displayRating = cached.info.rating
-            self.downloadState = dlState
-            self.isLoading = false
-            // Perf P0-4: 预处理评论 HTML
-            preprocessComments(cached.comments.comments)
-            // Perf P0-5: 一次性检查阅读进度
-            checkReadingProgress(gid: gid)
-            debugLog("Loaded from cache - Comments: \(cached.comments.comments.count), HasMore: \(cached.comments.hasMore)")
-            return
-        }
-
-        do {
-            let site = GalleryActionService.siteBaseURL
-            let urlStr = "\(site)g/\(gid)/\(token)/"
-            debugLog("Fetching detail from: \(urlStr)")
-            let result = try await EhAPI.shared.getGalleryDetail(url: urlStr)
-            try Task.checkCancellation()
-            guard isCurrentDetailLoad(generation) else { return }
-
-            // 2) 存入缓存 (对标 Android: EhApplication.getGalleryDetailCache().put(result.gid, result))
-            GalleryCache.shared.putDetail(result)
-
-            // 下载状态与本地收藏互不依赖，并行查询以缩短详情首屏等待时间。
-            async let dlState = DownloadManager.shared.getTaskState(gid: gid)
-            async let hasLocalFav: Bool = Task.detached(priority: .userInitiated) {
-                (try? EhDatabase.shared.containsLocalFavorite(gid: gid)) ?? false
-            }.value
-            let (resolvedDownloadState, resolvedLocalFavorite) = await (dlState, hasLocalFav)
-            guard isCurrentDetailLoad(generation) else { return }
-
-            self.detail = result
-            self.isFavorited = result.isFavorited || resolvedLocalFavorite
-            self.displayRating = result.info.rating
-            self.downloadState = resolvedDownloadState
-            self.isLoading = false
-
-            // Perf P0-4: 预处理评论 HTML
-            preprocessComments(result.comments.comments)
-            // Perf P0-5: 一次性检查阅读进度
-            checkReadingProgress(gid: gid)
-
-            // Fix F3-4: 如果当前正在下载，启动轮询任务监听状态变化
-            startDownloadPollingIfNeeded(gid: gid)
-        } catch {
-            guard detailLoadGeneration == generation else { return }
-            if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                self.isLoading = false
-                return
-            }
-            debugLog("Error loading detail: \(error)")
-            self.errorMessage = EhError.localizedMessage(for: error)
-            self.isLoading = false
-        }
-    }
-
-    private func isCurrentDetailLoad(_ generation: UUID) -> Bool {
-        detailLoadGeneration == generation && !Task.isCancelled
-    }
-
-    /// Fix B-3: 乐观更新 + API 失败回滚
-    func addFavorite(gid: Int64, token: String, slot: Int) async {
-        self.isFavorited = true  // 乐观更新
-        do {
-            try await GalleryActionService.shared.addFavorite(gid: gid, token: token, slot: slot)
-            Haptics.success()
-        } catch {
-            self.isFavorited = false  // 回滚
-            self.errorMessage = AppLocalization.format("收藏失败: %@", error.localizedDescription)
-        }
-    }
-
-    /// 添加到本地收藏 (对齐 Android FAV_CAT_LOCAL = -1, EhDB.putLocalFavorite)
-    func addLocalFavorite(gallery: GalleryInfo) async {
-        isFavorited = true
-        do {
-            try await GalleryActionService.shared.addLocalFavorite(gallery: gallery)
-            Haptics.success()
-        } catch {
-            isFavorited = false
-            errorMessage = AppLocalization.format("本地收藏失败: %@", error.localizedDescription)
-        }
-    }
-
-    /// Fix B-3: 乐观更新 + API 失败回滚
-    func removeFavorite(gid: Int64, token: String) async {
-        self.isFavorited = false  // 乐观更新
-        do {
-            try await GalleryActionService.shared.removeFavorite(gid: gid, token: token)
-            Haptics.impact()
-        } catch {
-            self.isFavorited = true  // 回滚
-            self.errorMessage = AppLocalization.format("取消收藏失败: %@", error.localizedDescription)
-        }
-    }
-
-    // MARK: - Perf P0-4: 预处理评论 HTML
-
-    /// 在 loadDetail 成功后调用 — 后台剥离 HTML 标签，View body 直接读取纯文本
-    func preprocessComments(_ rawComments: [GalleryComment]) {
-        processedComments = rawComments.map { comment in
-            ProcessedComment(
-                id: comment.id,
-                user: comment.user,
-                time: comment.time,
-                score: comment.score,
-                attributedBody: GalleryCommentLinks.attributedText(fromHTML: comment.comment)
-            )
-        }
-    }
-
-    // MARK: - Perf P0-5: 一次性检查阅读进度
-
-    /// 在 loadDetail 成功后调用 — 避免 body 每次重算时读 UserDefaults
-    func checkReadingProgress(gid: Int64) {
-        let key = "reading_progress_\(gid)"
-        hasReadingProgress = UserDefaults.standard.object(forKey: key) != nil
-    }
-
-    func startDownload(gallery: GalleryInfo) async {
-        await GalleryActionService.shared.startDownload(gallery: gallery)
-        let state = await DownloadManager.shared.getTaskState(gid: gallery.gid)
-        self.downloadState = state
-        // Fix F3-4: 开始下载后启动轮询
-        startDownloadPollingIfNeeded(gid: gallery.gid)
-    }
-
-    /// Fix F3-4: 当下载状态为进行中/等待时，每 2 秒轮询状态更新
-    func startDownloadPollingIfNeeded(gid: Int64) {
-        // 只在下载中/等待中状态才轮询
-        guard downloadState == DownloadManager.stateDownload || downloadState == DownloadManager.stateWait else {
-            downloadPollingTask?.cancel()
-            downloadPollingTask = nil
-            return
-        }
-        // 避免重复启动
-        guard downloadPollingTask == nil else { return }
-
-        downloadPollingTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard !Task.isCancelled, let self = self else { break }
-                let newState = await DownloadManager.shared.getTaskState(gid: gid)
-                self.downloadState = newState
-                // 状态不再是“进行中”时停止轮询
-                if newState != DownloadManager.stateDownload && newState != DownloadManager.stateWait {
-                    break
-                }
-            }
-            self?.downloadPollingTask = nil
-        }
-    }
-
-    /// 根据 downloadState 返回按钮图标 (对齐 Android 下载状态)
-    var downloadIcon: String {
-        switch downloadState {
-        case DownloadManager.stateDownload, DownloadManager.stateWait:
-            return "arrow.down.circle.fill"
-        case DownloadManager.stateFinish:
-            return "checkmark.circle.fill"
-        case DownloadManager.stateFailed:
-            return "exclamationmark.circle"
-        default:
-            return "arrow.down.circle"
-        }
-    }
-
-    /// 根据 downloadState 返回按钮标题
-    var downloadTitle: String {
-        switch downloadState {
-        case DownloadManager.stateDownload:
-            return AppLocalization.localized("下载中")
-        case DownloadManager.stateWait:
-            return AppLocalization.localized("等待中")
-        case DownloadManager.stateFinish:
-            return AppLocalization.localized("已下载")
-        case DownloadManager.stateFailed:
-            return AppLocalization.localized("失败")
-        default:
-            return AppLocalization.localized("下载")
-        }
-    }
-
-    func rateGallery(gid: Int64, token: String, rating: Float) async {
-        guard let detail = detail, detail.apiUid > 0, !detail.apiKey.isEmpty else { return }
-
-        do {
-            let result = try await EhAPI.shared.rateGallery(
-                apiUid: detail.apiUid,
-                apiKey: detail.apiKey,
-                gid: gid,
-                token: token,
-                rating: rating
-            )
-            // 如果返回有效评分则使用，否则使用用户选择的评分
-            self.displayRating = result.rating > 0 ? Float(result.rating) : rating
-        } catch {
-            debugLog("Rate gallery failed: \(error)")
-        }
-    }
-
-    /// 新增标签与既有标签投票共用 EH 的 `taggallery` API。服务端返回完整
-    /// tagpane，因此成功后直接替换标签组，可同时同步权重及当前用户的投票状态。
-    @discardableResult
-    func voteTag(
-        _ tags: String,
-        vote: Int,
-        gid: Int64,
-        token: String
-    ) async -> Bool {
-        let normalizedTags = tags.trimmingCharacters(in: .whitespacesAndNewlines)
-        let operationKey = normalizedTags.lowercased()
-        guard !operationKey.isEmpty,
-              vote == 1 || vote == -1,
-              !updatingTags.contains(operationKey)
-        else {
-            return false
-        }
-
-        updatingTags.insert(operationKey)
-        tagErrorMessage = nil
-        defer { updatingTags.remove(operationKey) }
-
-        do {
-            let credentials = try await resolveAPICredentials(gid: gid, token: token)
-            let updatedGroups = try await EhAPI.shared.voteTag(
-                apiUid: credentials.uid,
-                apiKey: credentials.key,
-                gid: gid,
-                token: token,
-                tags: normalizedTags,
-                vote: vote
-            )
-
-            guard var updatedDetail = detail else { return false }
-            updatedDetail.tags = updatedGroups
-            detail = updatedDetail
-            GalleryCache.shared.putDetail(updatedDetail)
-            tagErrorMessage = nil
-            Haptics.success()
-            return true
-        } catch {
-            tagErrorMessage = EhError.localizedMessage(for: error)
-            return false
-        }
-    }
-
-    @discardableResult
-    func addTags(_ tags: String, gid: Int64, token: String) async -> Bool {
-        await voteTag(tags, vote: 1, gid: gid, token: token)
-    }
-
-    private func resolveAPICredentials(
-        gid: Int64,
-        token: String
-    ) async throws -> (uid: Int64, key: String) {
-        if let detail, detail.apiUid > 0, !detail.apiKey.isEmpty {
-            return (detail.apiUid, detail.apiKey)
-        }
-
-        // 旧缓存可能来自登录前，缺少页面内的 API 凭证；此时刷新详情，
-        // 避免用户必须手动切换页面后才能操作标签。
-        let site = AppSettings.shared.gallerySite
-        let url = EhURL.galleryDetailUrl(gid: gid, token: token, site: site)
-        let refreshed = try await EhAPI.shared.getGalleryDetail(url: url)
-        guard refreshed.apiUid > 0, !refreshed.apiKey.isEmpty else {
-            throw EhError.parseError("登录凭据不可用，请重新登录后再试")
-        }
-
-        detail = refreshed
-        GalleryCache.shared.putDetail(refreshed)
-        preprocessComments(refreshed.comments.comments)
-        return (refreshed.apiUid, refreshed.apiKey)
-    }
-
-    /// 加载全部评论 (带 ?hc=1 参数获取所有评论)
-    func loadAllComments(gid: Int64, token: String) async {
-        guard !isLoadingComments else { return }
-
-        isLoadingComments = true
-
-        do {
-            let site = GalleryActionService.siteBaseURL
-            // 添加 hc=1 参数来获取全部评论
-            let urlStr = "\(site)g/\(gid)/\(token)/?hc=1"
-            let result = try await EhAPI.shared.getGalleryDetail(url: urlStr)
-
-            // 更新详情（主要是评论列表）
-            // 保留原有详情，只更新评论部分
-            if var currentDetail = self.detail {
-                currentDetail.comments = result.comments
-                self.detail = currentDetail
-                // 更新缓存
-                GalleryCache.shared.putDetail(currentDetail)
-            }
-            self.isLoadingComments = false
-        } catch {
-            self.isLoadingComments = false
-            debugLog("Load all comments failed: \(error)")
-        }
-    }
-
-    func replaceComments(_ comments: GalleryCommentList) {
-        guard var updatedDetail = detail else { return }
-        updatedDetail.comments = comments
-        detail = updatedDetail
-        preprocessComments(comments.comments)
-        GalleryCache.shared.putDetail(updatedDetail)
-    }
-
-
-}
-
-// MARK: - FlowLayout (Tags)
-
-struct FlowLayout: Layout {
-    var spacing: CGFloat = 4
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let result = layout(in: proposal.width ?? 300, subviews: subviews)
-        return result.size
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let result = layout(in: bounds.width, subviews: subviews)
-        for (index, offset) in result.offsets.enumerated() {
-            subviews[index].place(at: CGPoint(x: bounds.minX + offset.x, y: bounds.minY + offset.y), proposal: .unspecified)
-        }
-    }
-
-    private func layout(in width: CGFloat, subviews: Subviews) -> (offsets: [CGPoint], size: CGSize) {
-        var offsets: [CGPoint] = []
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var maxWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x + size.width > width, x > 0 {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            offsets.append(CGPoint(x: x, y: y))
-            rowHeight = max(rowHeight, size.height)
-            x += size.width + spacing
-            maxWidth = max(maxWidth, x)
-        }
-
-        return (offsets, CGSize(width: maxWidth, height: y + rowHeight))
-    }
-}
-
-// MARK: - Add Gallery Tags
-
-private struct AddGalleryTagsSheet: View {
-    @Binding var text: String
-    let isSubmitting: Bool
-    let onCancel: () -> Void
-    let onSubmit: () -> Void
-    @FocusState private var isTextFocused: Bool
-
-    private var canSubmit: Bool {
-        !isSubmitting && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+/// 将紧凑标题栏的滚动阈值状态与详情主体隔离：滑过 240pt 时仅刷新顶部悬浮条，
+/// 不再触发标签流式布局与预览 LazyVGrid 的整页重算，显著消除详情页滑动掉帧。
+private struct DetailCompactHeaderScrollContainer<Content: View, Header: View>: View {
+    let resetID: Int64
+    let reduceMotion: Bool
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let compactHeader: () -> Header
+
+    @State private var isCompactHeaderVisible = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 7) {
-                Image(systemName: "tag.badge.plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 22, height: 22, alignment: .center)
-                Text("新增标签")
-                    .font(.title3.bold())
-            }
-
-            Text("请输入 namespace:tag；多个标签以逗号分隔。标签会提交至当前 EH 站点。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            VStack(alignment: .leading, spacing: 7) {
-                Label("标签", systemImage: "number")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                TextField(
-                    "例如 female:glasses, language:chinese",
-                    text: $text,
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .lineLimit(2...3)
-                .focused($isTextFocused)
-                .onSubmit {
-                    if canSubmit { onSubmit() }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(
-                        isTextFocused
-                            ? Color.accentColor.opacity(0.72)
-                            : Color.secondary.opacity(0.2),
-                        lineWidth: isTextFocused ? 1.5 : 1
-                    )
-            }
-            .animation(.easeOut(duration: 0.16), value: isTextFocused)
-
-            HStack(spacing: 10) {
-                if isSubmitting {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在提交…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Button("取消", action: onCancel)
-                    .buttonStyle(.bordered)
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(isSubmitting)
-
-                Button(action: onSubmit) {
-                    if isSubmitting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text("提交")
-                    }
-                }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canSubmit)
+        ScrollView {
+            content()
+        }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            max(0, geometry.contentOffset.y + geometry.contentInsets.top) >= 240
+        } action: { _, isVisible in
+            if isCompactHeaderVisible != isVisible {
+                isCompactHeaderVisible = isVisible
             }
         }
-        .padding(18)
-        #if os(macOS)
-        .frame(minWidth: 420, idealWidth: 480)
-        #else
-        .frame(maxWidth: 520)
-        #endif
-    }
-}
-
-// MARK: - RatingSheet
-
-struct RatingSheet: View {
-    let currentRating: Float
-    let onRate: (Float) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var selectedRating: Float = 2.5
-
-    var body: some View {
-        VStack(spacing: 20) {
-            Text("评分")
-                .font(.headline)
-
-            HStack(spacing: 8) {
-                ForEach(0..<5) { i in
-                    Image(systemName: starIcon(index: i))
-                        .font(.title)
-                        .foregroundStyle(.orange)
-                        .onTapGesture {
-                            selectedRating = Float(i) + 1.0
-                            Haptics.select()
-                        }
-                }
-            }
-
-            Text(String(format: "%.1f", selectedRating))
-                .font(.title2.bold())
-                .monospacedDigit()
-
-            HStack(spacing: 16) {
-                Button("取消") {
-                    dismiss()
-                }
-                .buttonStyle(.bordered)
-
-                Button("确定") {
-                    Haptics.success()
-                    onRate(selectedRating)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
+        .overlay(alignment: .top) {
+            if isCompactHeaderVisible {
+                compactHeader()
+                    .glassEffect(.regular, in: .rect(cornerRadius: 24))
+                    .padding(.horizontal, 8)
+                    .padding(.top, 6)
+                    .transition(.opacity.combined(with: .offset(y: reduceMotion ? 0 : -8)))
+                    .zIndex(10)
             }
         }
-        .padding()
-        .onAppear {
-            selectedRating = max(0.5, currentRating)
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: isCompactHeaderVisible)
+        .onChange(of: resetID) { _, _ in
+            isCompactHeaderVisible = false
         }
-    }
-
-    private func starIcon(index: Int) -> String {
-        let fill = selectedRating - Float(index)
-        if fill >= 1.0 { return "star.fill" }
-        if fill >= 0.5 { return "star.leadinghalf.filled" }
-        return "star"
-    }
-}
-
-// MARK: - 精灵图预览视图
-
-nonisolated final class SpriteCGImageBox: @unchecked Sendable {
-    let image: CGImage
-
-    init(_ image: CGImage) {
-        self.image = image
-    }
-}
-
-/// 所有预览格子共享同一个精灵图请求。下载、解码和裁剪均不占用 MainActor，
-/// 避免“查看全部”同时创建几十个格子时阻塞 AppKit 布局。
-actor SpritePreviewPipeline {
-    static let shared = SpritePreviewPipeline()
-
-    private let sheetCache = NSCache<NSURL, SpriteCGImageBox>()
-    private let cropCache = NSCache<NSString, SpriteCGImageBox>()
-    private var inFlightSheets: [URL: Task<SpriteCGImageBox?, Never>] = [:]
-
-    init() {
-        sheetCache.countLimit = 24
-        cropCache.countLimit = 600
-        cropCache.totalCostLimit = 80 * 1024 * 1024
-    }
-
-    func croppedImage(
-        for preview: NormalPreview,
-        referer: String
-    ) async -> SpriteCGImageBox? {
-        guard let url = URL(string: preview.imageUrl) else { return nil }
-        let key = cropKey(for: preview)
-        if let cached = cropCache.object(forKey: key) {
-            return cached
-        }
-        guard let sheet = await sheet(for: url, referer: referer) else { return nil }
-
-        let requestedRect = CGRect(
-            x: preview.offsetX,
-            y: preview.offsetY,
-            width: preview.clipWidth,
-            height: preview.clipHeight
-        ).integral
-        let imageBounds = CGRect(
-            x: 0,
-            y: 0,
-            width: sheet.image.width,
-            height: sheet.image.height
-        )
-        let cropRect = requestedRect.intersection(imageBounds)
-        guard !cropRect.isNull, cropRect.width > 0, cropRect.height > 0 else {
-            return nil
-        }
-
-        let cropped = await Task.detached(priority: .utility) {
-            sheet.image.cropping(to: cropRect).map(SpriteCGImageBox.init)
-        }.value
-        if let cropped {
-            cropCache.setObject(
-                cropped,
-                forKey: key,
-                cost: cropped.image.bytesPerRow * cropped.image.height
-            )
-        }
-        return cropped
-    }
-
-    private func sheet(for url: URL, referer: String) async -> SpriteCGImageBox? {
-        if let cached = sheetCache.object(forKey: url as NSURL) {
-            return cached
-        }
-        if let task = inFlightSheets[url] {
-            return await task.value
-        }
-
-        let task = Task(priority: .utility) {
-            await Self.loadSheet(url: url, referer: referer)
-        }
-        inFlightSheets[url] = task
-        let result = await task.value
-        inFlightSheets[url] = nil
-        if let result {
-            sheetCache.setObject(result, forKey: url as NSURL)
-        }
-        return result
-    }
-
-    private static func loadSheet(url: URL, referer: String) async -> SpriteCGImageBox? {
-        var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy)
-        request.timeoutInterval = 30
-        request.setValue(EhRequestBuilder.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(referer, forHTTPHeaderField: "Referer")
-
-        if let cached = URLCache.shared.cachedResponse(for: request),
-           let decoded = await decode(cached.data) {
-            return decoded
-        }
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode) else {
-                return nil
-            }
-            guard let decoded = await decode(data) else { return nil }
-            URLCache.shared.storeCachedResponse(
-                CachedURLResponse(response: response, data: data),
-                for: request
-            )
-            return decoded
-        } catch {
-            return nil
-        }
-    }
-
-    private static func decode(_ data: Data) async -> SpriteCGImageBox? {
-        await Task.detached(priority: .utility) {
-            let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithData(data as CFData, options),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, [
-                    kCGImageSourceShouldCacheImmediately: true
-                  ] as CFDictionary) else {
-                return nil
-            }
-            return SpriteCGImageBox(image)
-        }.value
-    }
-
-    private func cropKey(for preview: NormalPreview) -> NSString {
-        "\(preview.imageUrl)|\(preview.offsetX),\(preview.offsetY),\(preview.clipWidth),\(preview.clipHeight)" as NSString
-    }
-}
-
-struct SpritePreviewView: View {
-    let preview: NormalPreview
-    @State private var croppedImage: CGImage?
-    @State private var failed = false
-
-    var body: some View {
-        Group {
-            if let croppedImage {
-                Image(decorative: croppedImage, scale: 1)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                Color(.tertiarySystemFill)
-                    .overlay {
-                        if failed {
-                            Image(systemName: "exclamationmark.triangle")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-            }
-        }
-        .task(id: SpriteLoadID(preview: preview)) {
-            let referer = GalleryActionService.siteBaseURL
-            guard let result = await SpritePreviewPipeline.shared.croppedImage(
-                for: preview,
-                referer: referer
-            ),
-                  !Task.isCancelled else {
-                if !Task.isCancelled { failed = true }
-                return
-            }
-            croppedImage = result.image
-            failed = false
-        }
-    }
-
-    private struct SpriteLoadID: Hashable {
-        let url: String
-        let offsetX: Int
-        let offsetY: Int
-        let width: Int
-        let height: Int
-
-        init(preview: NormalPreview) {
-            url = preview.imageUrl
-            offsetX = preview.offsetX
-            offsetY = preview.offsetY
-            width = preview.clipWidth
-            height = preview.clipHeight
-        }
-    }
-}
-
-// MARK: - FavoriteSlotPicker (对齐 Android FavoritesActivity 收藏夹选择器)
-
-struct FavoriteSlotPicker: View {
-    let onSelect: (Int) -> Void
-    let onCancel: () -> Void
-    /// 是否显示本地收藏选项 (对齐 Android: slot -1 = 本地收藏)
-    var showLocalOption: Bool = true
-
-    var body: some View {
-        NavigationStack {
-            List {
-                // 本地收藏 (对齐 Android FAV_CAT_LOCAL = -1)
-                if showLocalOption {
-                    Button {
-                        onSelect(-1)
-                    } label: {
-                        HStack {
-                            Image(systemName: "internaldrive")
-                                .foregroundStyle(.secondary)
-                            Text("本地收藏")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                        }
-                    }
-                }
-
-                // 云端收藏 0-9 (对齐 Android favCatArray)
-                ForEach(0..<10) { slot in
-                    Button {
-                        onSelect(slot)
-                    } label: {
-                        HStack {
-                            Image(systemName: "heart.fill")
-                                .foregroundStyle(favSlotColor(slot))
-                            Text(AppSettings.shared.favCatName(slot))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            let count = AppSettings.shared.favCount(slot)
-                            if count > 0 {
-                                Text("\(count)")
-                                    .foregroundStyle(.secondary)
-                                    .font(.subheadline)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("选择收藏夹")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { onCancel() }
-                }
-            }
-        }
-        #if os(macOS)
-        .frame(minWidth: 420, idealWidth: 480, minHeight: 420, idealHeight: 520)
-        #endif
-    }
-
-    static func favSlotColor(_ slot: Int) -> Color {
-        let colors: [Color] = [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .pink, .brown, .gray]
-        return slot >= 0 && slot < colors.count ? colors[slot] : .secondary
-    }
-
-    private func favSlotColor(_ slot: Int) -> Color {
-        Self.favSlotColor(slot)
     }
 }

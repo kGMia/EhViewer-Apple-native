@@ -229,6 +229,13 @@ private actor ThumbnailImagePipeline {
             if recentFailures.count > 500 {
                 let cutoff = Date().addingTimeInterval(-failureCooldown)
                 recentFailures = recentFailures.filter { $0.value >= cutoff }
+                // A burst of distinct failures within the cooldown must also
+                // be bounded; expiry alone does not bound this dictionary.
+                if recentFailures.count > 500 {
+                    let oldest = recentFailures.sorted { $0.value < $1.value }
+                        .prefix(recentFailures.count - 500)
+                    for entry in oldest { recentFailures.removeValue(forKey: entry.key) }
+                }
             }
         }
         return result
@@ -240,6 +247,16 @@ private actor ThumbnailImagePipeline {
         maxPixelSize: CGFloat,
         maxRetries: Int
     ) async -> LoadedThumbnail? {
+        if url.isFileURL {
+            let fileData: Data? = await Task.detached(priority: .utility) {
+                try? Data(contentsOf: url)
+            }.value
+            guard let fileData, let image = await decode(fileData, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            return LoadedThumbnail(image: image)
+        }
+
         var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy)
         request.setValue(referer, forHTTPHeaderField: "Referer")
 
@@ -278,41 +295,43 @@ private actor ThumbnailImagePipeline {
 
     private static func decode(_ data: Data, maxPixelSize: CGFloat) async -> PlatformImage? {
         await Task.detached(priority: .utility) {
-            let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
-                return nil
+            BackgroundPerformanceDiagnostics.measure("ThumbnailDecode") { () -> PlatformImage? in
+                let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
+                    return nil
+                }
+                if CGImageSourceGetCount(source) > 1,
+                   let animated = decodeAnimatedPlatformImage(
+                       data: data,
+                       source: source,
+                       requestedMaxPixelSize: min(maxPixelSize, 420),
+                       maximumFrames: 24,
+                       pixelBudget: 4_000_000
+                   ) {
+                    return animated
+                }
+                let thumbnailOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                    source,
+                    0,
+                    thumbnailOptions as CFDictionary
+                ) else {
+                    return nil
+                }
+                #if os(macOS)
+                return NSImage(
+                    cgImage: cgImage,
+                    size: NSSize(width: cgImage.width, height: cgImage.height)
+                )
+                #else
+                return UIImage(cgImage: cgImage)
+                #endif
             }
-            if CGImageSourceGetCount(source) > 1,
-               let animated = decodeAnimatedPlatformImage(
-                   data: data,
-                   source: source,
-                   requestedMaxPixelSize: min(maxPixelSize, 420),
-                   maximumFrames: 24,
-                   pixelBudget: 4_000_000
-               ) {
-                return animated
-            }
-            let thumbnailOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
-                source,
-                0,
-                thumbnailOptions as CFDictionary
-            ) else {
-                return nil
-            }
-            #if os(macOS)
-            return NSImage(
-                cgImage: cgImage,
-                size: NSSize(width: cgImage.width, height: cgImage.height)
-            )
-            #else
-            return UIImage(cgImage: cgImage)
-            #endif
         }.value
     }
 }
@@ -322,6 +341,7 @@ private actor ThumbnailImagePipeline {
 struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     let url: URL?
     let showProgress: Bool
+    let animatedContentMode: ContentMode
     let onImageSize: ((CGSize) -> Void)?
     let onImageLoaded: ((PlatformImage) -> Void)?
     @ViewBuilder let content: (Image) -> Content
@@ -335,6 +355,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     init(
         url: URL?,
         showProgress: Bool = true,
+        animatedContentMode: ContentMode = .fill,
         onImageSize: ((CGSize) -> Void)? = nil,
         onImageLoaded: ((PlatformImage) -> Void)? = nil,
         @ViewBuilder content: @escaping (Image) -> Content,
@@ -342,6 +363,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     ) {
         self.url = url
         self.showProgress = showProgress
+        self.animatedContentMode = animatedContentMode
         self.onImageSize = onImageSize
         self.onImageLoaded = onImageLoaded
         self.content = content
@@ -356,7 +378,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         Group {
             if let image {
                 if image.isAnimatedPlatformImage {
-                    PlatformAnimatedImageView(image: image, contentMode: .fill)
+                    PlatformAnimatedImageView(image: image, contentMode: animatedContentMode)
                         .onAppear {
                             onImageSize?(image.size)
                         }
@@ -538,9 +560,23 @@ struct PlatformAnimatedImageView: View {
     let image: PlatformImage
     let contentMode: ContentMode
 
+    @State private var reducedResourceUsage = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isVisible = false
+
     var body: some View {
-        PlatformAnimatedImageRepresentable(image: image, contentMode: contentMode)
-            .aspectRatio(image.size, contentMode: contentMode)
+        PlatformAnimatedImageRepresentable(
+            image: image,
+            contentMode: contentMode,
+            isPlaying: isVisible && scenePhase == .active && !reduceMotion && !reducedResourceUsage
+        )
+        .aspectRatio(image.size, contentMode: contentMode)
+        .observeReducedResourceUsage($reducedResourceUsage)
+        // Both call sites live in scroll views. A low threshold also supports
+        // tall reader pages which never occupy half their own height onscreen.
+        .onScrollVisibilityChange(threshold: 0.01) { isVisible = $0 }
+        .onDisappear { isVisible = false }
     }
 }
 
@@ -548,6 +584,7 @@ struct PlatformAnimatedImageView: View {
 private struct PlatformAnimatedImageRepresentable: UIViewRepresentable {
     let image: UIImage
     let contentMode: ContentMode
+    let isPlaying: Bool
 
     func makeUIView(context: Context) -> UIImageView {
         let view = UIImageView()
@@ -558,24 +595,37 @@ private struct PlatformAnimatedImageRepresentable: UIViewRepresentable {
     func updateUIView(_ view: UIImageView, context: Context) {
         view.contentMode = contentMode == .fill ? .scaleAspectFill : .scaleAspectFit
         if view.image !== image { view.image = image }
-        view.startAnimating()
+        if isPlaying {
+            if !view.isAnimating { view.startAnimating() }
+        } else {
+            view.stopAnimating()
+        }
+    }
+
+    static func dismantleUIView(_ view: UIImageView, coordinator: ()) {
+        view.stopAnimating()
     }
 }
 #else
 private struct PlatformAnimatedImageRepresentable: NSViewRepresentable {
     let image: NSImage
     let contentMode: ContentMode
+    let isPlaying: Bool
 
     func makeNSView(context: Context) -> NSImageView {
         let view = NSImageView()
-        view.animates = true
+        view.animates = false
         return view
     }
 
     func updateNSView(_ view: NSImageView, context: Context) {
         view.imageScaling = .scaleProportionallyUpOrDown
         if view.image !== image { view.image = image }
-        view.animates = true
+        view.animates = isPlaying
+    }
+
+    static func dismantleNSView(_ view: NSImageView, coordinator: ()) {
+        view.animates = false
     }
 }
 #endif

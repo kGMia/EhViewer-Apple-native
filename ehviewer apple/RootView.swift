@@ -108,9 +108,12 @@ struct RootView: View {
         }
         .alert("ExHentai 可用", isPresented: $showExHAlert) {
             Button("切换到 ExHentai") {
+                AppSettings.shared.exHentaiPromptedMemberID = EhCookieManager.shared.memberId
                 AppSettings.shared.gallerySite = .exHentai
             }
-            Button("保持 E-Hentai", role: .cancel) {}
+            Button("保持 E-Hentai", role: .cancel) {
+                AppSettings.shared.exHentaiPromptedMemberID = EhCookieManager.shared.memberId
+            }
         } message: {
             Text("检测到你的账号拥有 ExHentai 访问权限，是否切换到 ExHentai？")
         }
@@ -152,6 +155,8 @@ struct RootView: View {
             switch phase {
             case .active:
                 checkClipboardForGalleryUrl()
+                // 应用回到前台时仅恢复等待队列，不恢复手动暂停的任务
+                Task { await DownloadManager.shared.resumeAllWaiting() }
             case .inactive, .background:
                 if phase == .background {
                     ApplicationBootstrap.shared.scheduleDatabaseMaintenance()
@@ -253,8 +258,12 @@ struct RootView: View {
             debugLog("[RootView] 获取用户资料失败: \(error)")
         }
 
-        // 3. ExH 可达性检测
+        // 3. ExH 可达性检测. Do not probe or prompt again after the current
+        // account answered, and never prompt while ExHentai is already selected.
         guard !Task.isCancelled else { return }
+        guard AppSettings.shared.gallerySite == .eHentai,
+              let memberID = EhCookieManager.shared.memberId,
+              AppSettings.shared.exHentaiPromptedMemberID != memberID else { return }
         do {
             guard let url = URL(string: "https://exhentai.org/") else { return }
             var request = URLRequest(url: url)
@@ -270,7 +279,9 @@ struct RootView: View {
             guard !Task.isCancelled else { return }
 
             if let httpResponse = response as? HTTPURLResponse,
-               httpResponse.statusCode == 200, data.count >= 1000 {
+               httpResponse.statusCode == 200, data.count >= 1000,
+               AppSettings.shared.gallerySite == .eHentai,
+               AppSettings.shared.exHentaiPromptedMemberID != memberID {
                 // ExHentai 可访问 — 提示切换
                 showExHAlert = true
             }
@@ -365,7 +376,7 @@ struct RootView: View {
                     let patterns: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [\.probableWebURL]
                     let results = try await UIPasteboard.general.detectedPatterns(for: patterns)
                     guard results.contains(\.probableWebURL) else { return }
-                    // 剪贴板确实包含 URL，再读取内容 (此时系统不会再弹隐私提示)
+                    // 检测不授予读取权限；实际读取仍遵循系统粘贴授权。
                     await MainActor.run {
                         readClipboardContent()
                     }
@@ -377,9 +388,34 @@ struct RootView: View {
             readClipboardContent()
         }
         #else
-        readClipboardContent()
+        // Pattern detection does not read the payload or grant permission.
+        // Respect denial, and avoid prompting merely for unrelated clipboard text.
+        let initialPasteboard = NSPasteboard.general
+        guard initialPasteboard.accessBehavior != .alwaysDeny else { return }
+        let changeCount = initialPasteboard.changeCount
+        Task { @MainActor in
+            do {
+                let hasURL = try await Self.generalPasteboardContainsProbableWebURL()
+                let currentPasteboard = NSPasteboard.general
+                guard hasURL,
+                      currentPasteboard.changeCount == changeCount,
+                      currentPasteboard.accessBehavior != .alwaysDeny,
+                      flowStep == .main, scenePhase == .active else { return }
+                readClipboardContent()
+            } catch {
+                // Detection failure must not fall back to a direct read.
+            }
+        }
         #endif
     }
+
+    #if os(macOS)
+    private nonisolated static func generalPasteboardContainsProbableWebURL() async throws -> Bool {
+        let patterns: Set<PartialKeyPath<NSPasteboard.DetectedValues>> = [\.probableWebURL]
+        let found = try await NSPasteboard.general.detectedPatterns(for: patterns)
+        return found.contains(\.probableWebURL)
+    }
+    #endif
 
     /// 读取剪贴板内容并匹配画廊链接
     private func readClipboardContent() {

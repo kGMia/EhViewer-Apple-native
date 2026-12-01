@@ -169,42 +169,45 @@ public final class EhDNS: @unchecked Sendable {
         return forceDomainFronting(to: request)
     }
 
-    /// 强制域名前置 — 无视 isEnabled 设置
-    /// 用于: VPN 代理 503 回退时，绕过 HTTP 代理同时使用内置 DNS 真实 IP
-    /// 避免 Clash fake-ip 模式下 TLS 握手失败
+    /// 强制域名前置 — 返回单个候选请求
     public func forceDomainFronting(to request: URLRequest) -> URLRequest {
-        guard let url = request.url, let host = url.host else { return request }
+        forceDomainFrontingCandidates(to: request, limit: 1).first ?? request
+    }
+
+    /// 返回最多 `limit` 个内置 IP 的域名前置候选请求，便于单个 IP 不可达时顺序回退。
+    public func forceDomainFrontingCandidates(to request: URLRequest, limit: Int = 3) -> [URLRequest] {
+        guard let url = request.url, let host = url.host else { return [] }
 
         let ips = forceResolve(host: host)
-        guard let ip = ips.first else { return request }  // 无内置 IP 则原样返回
+        guard !ips.isEmpty else { return [] }
 
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        components?.host = ip
+        let cookies = HTTPCookieStorage.shared.cookies(for: url) ?? []
+        let cookieHeaders = cookies.isEmpty ? [:] : HTTPCookie.requestHeaderFields(with: cookies)
 
-        guard let newUrl = components?.url else { return request }
+        return ips.prefix(max(1, limit)).compactMap { ip in
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.host = ip
+            guard let newUrl = components?.url else { return nil }
 
-        var modifiedRequest = URLRequest(url: newUrl)
-        modifiedRequest.allHTTPHeaderFields = request.allHTTPHeaderFields
-        modifiedRequest.httpMethod = request.httpMethod
-        modifiedRequest.httpBody = request.httpBody
-        modifiedRequest.timeoutInterval = request.timeoutInterval
-        // 设置原始 Host 头 (关键: TLS delegate 会从此 header 读取原始域名做证书验证)
-        modifiedRequest.setValue(host, forHTTPHeaderField: "Host")
+            var modifiedRequest = URLRequest(url: newUrl)
+            modifiedRequest.allHTTPHeaderFields = request.allHTTPHeaderFields
+            modifiedRequest.httpMethod = request.httpMethod
+            modifiedRequest.httpBody = request.httpBody
+            modifiedRequest.timeoutInterval = request.timeoutInterval
+            // 设置原始 Host 头 (关键: TLS delegate 会从此 header 读取原始域名做证书验证)
+            modifiedRequest.setValue(host, forHTTPHeaderField: "Host")
 
-        // 手动携带 Cookie (关键: URL 域名变成 IP 后, HTTPCookieStorage 不会自动匹配 cookies)
-        if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
-            let cookieHeaders = HTTPCookie.requestHeaderFields(with: cookies)
+            // 手动携带 Cookie (关键: URL 域名变成 IP 后, HTTPCookieStorage 不会自动匹配 cookies)
             for (key, value) in cookieHeaders {
-                // 如果原始请求已有 Cookie header, 合并; 否则直接设置
                 if let existing = modifiedRequest.value(forHTTPHeaderField: key), !existing.isEmpty {
                     modifiedRequest.setValue("\(existing); \(value)", forHTTPHeaderField: key)
                 } else {
                     modifiedRequest.setValue(value, forHTTPHeaderField: key)
                 }
             }
-        }
 
-        return modifiedRequest
+            return modifiedRequest
+        }
     }
 }
 

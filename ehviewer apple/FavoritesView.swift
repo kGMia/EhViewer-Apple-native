@@ -506,6 +506,7 @@ struct FavoritesView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 }
             }
         }
@@ -522,8 +523,7 @@ struct FavoritesView: View {
                     .overlay {
                         ProgressView("处理中...")
                             .padding()
-                            .background(.regularMaterial)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .glassEffect(.regular, in: .rect(cornerRadius: 18))
                     }
             }
         }
@@ -732,6 +732,7 @@ struct FavoritesView: View {
                 }
             }
             .listStyle(.plain)
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .refreshable {
                 await favoriteIndex.syncIfNeeded(force: true)
                 loadIndexedFavorites()

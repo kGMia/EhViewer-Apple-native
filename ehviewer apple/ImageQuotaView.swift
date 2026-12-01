@@ -18,12 +18,14 @@ final class ImageQuotaViewModel {
     @ObservationIgnored private let loader: () async throws -> HomeDetail
     @ObservationIgnored private let context: () -> String
 
-    init(loader: @escaping () async throws -> HomeDetail = { try await EhAPI.shared.getHomeDetail() },
-         context: @escaping () -> String = {
-             "\(AppSettings.shared.gallerySite.rawValue):\(EhCookieManager.shared.memberId ?? "guest"):\(EhCookieManager.shared.isSignedIn)"
-         }) {
-        self.loader = loader
-        self.context = context
+    init(
+        loader: (@MainActor () async throws -> HomeDetail)? = nil,
+        context: (@MainActor () -> String)? = nil
+    ) {
+        self.loader = loader ?? { try await EhAPI.shared.getHomeDetail() }
+        self.context = context ?? {
+            "\(AppSettings.shared.gallerySite.rawValue):\(EhCookieManager.shared.memberId ?? "guest"):\(EhCookieManager.shared.isSignedIn)"
+        }
     }
 
     var remaining: Int { max(0, (detail?.totalLimit ?? 0) - (detail?.currentUsed ?? 0)) }
@@ -154,6 +156,7 @@ struct ImageQuotaView: View {
                     Button("关闭", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
                 }
             }
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

@@ -8,6 +8,7 @@
 import SwiftUI
 import EhSettings
 import EhAPI
+import EhCookie
 import EhDownload
 import EhDatabase
 import EhSpider
@@ -113,6 +114,7 @@ struct SettingsView: View {
         .onChange(of: vm.showLogin) { _, isPresented in
             if !isPresented { vm.checkLoginState() }
         }
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -153,7 +155,7 @@ struct SettingsView: View {
                             Text(name)
                                 .font(.subheadline.bold())
                         } else {
-                            Text("已登录")
+                            Text("已登录（用户名不可用）")
                                 .font(.subheadline.bold())
                         }
                         HStack(spacing: 8) {
@@ -162,7 +164,7 @@ struct SettingsView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            Text(AppLocalization.localized(vm.hasExAccess ? "ExHentai 可用" : "仅 E-Hentai (未登录)"))
+                            Text(AppLocalization.localized(vm.hasExAccess ? "ExHentai 可用" : "仅 E-Hentai"))
                                 .font(.caption)
                                 .foregroundStyle(vm.hasExAccess ? Color.green : .secondary)
                         }
@@ -654,6 +656,18 @@ struct SettingsView: View {
 
     private var cacheSection: some View {
         Section("缓存") {
+            Picker("缩略图缓存上限", selection: settingBinding(\.thumbnailCacheSize)) {
+                Text("240 MB").tag(240)
+                Text("480 MB").tag(480)
+                Text("640 MB").tag(640)
+                Text("960 MB").tag(960)
+            }
+            .onChange(of: AppSettings.shared.thumbnailCacheSize) { _, megabytes in
+                URLCache.shared.diskCapacity = megabytes * 1024 * 1024 * 2 / 3
+                Task { await EhAPI.shared.updateImageCacheBudget(totalMegabytes: megabytes) }
+                vm.calculateCacheSize()
+            }
+
             // 阅读缓存大小 (对齐 Android Settings.KEY_READ_CACHE_SIZE)
             Picker("阅读缓存大小", selection: settingBinding(\.readCacheSize)) {
                 Text("40 MB").tag(40)
@@ -671,19 +685,30 @@ struct SettingsView: View {
             }
 
             HStack {
-                Text("磁盘缓存")
+                Text("缓存总计")
                 Spacer()
                 Text(vm.diskCacheSize)
                     .foregroundStyle(.secondary)
             }
+
+            LabeledContent("网页与元数据", value: vm.documentCacheSize)
+                .foregroundStyle(.secondary)
+            LabeledContent("缩略图", value: vm.thumbnailCacheSize)
+                .foregroundStyle(.secondary)
+            LabeledContent("阅读图片", value: vm.readerCacheSize)
+                .foregroundStyle(.secondary)
 
             // 清除内存缓存 (对齐 Android: clear_memory_cache)
             Button("清除内存缓存") {
                 vm.clearMemoryCache()
             }
 
-            Button("清除磁盘缓存") {
-                vm.clearCache()
+            Menu("清理磁盘缓存") {
+                Button("清除网页与元数据") { vm.clearDocumentCache() }
+                Button("清除缩略图") { vm.clearThumbnailCache() }
+                Button("清除阅读图片") { vm.clearReaderCache() }
+                Divider()
+                Button("清除全部磁盘缓存", role: .destructive) { vm.clearCache() }
             }
             .disabled(vm.isClearingDiskCache)
         }
@@ -703,6 +728,16 @@ struct SettingsView: View {
             Button("导出数据") {
                 vm.exportData()
             }
+            .fileExporter(
+                isPresented: $vm.showExportPicker,
+                document: SettingsExportDocument(data: vm.exportDataPayload),
+                contentType: .json,
+                defaultFilename: "ehviewer_settings"
+            ) { result in
+                if case .failure(let error) = result {
+                    ErrorHandler.shared.handle(error, context: "ExportSettings")
+                }
+            }
 
             // 导入数据 (对齐 Android: import_data)
             Button("导入数据") {
@@ -714,6 +749,49 @@ struct SettingsView: View {
                 allowsMultipleSelection: false
             ) { result in
                 vm.handleImport(result)
+            }
+
+            // 从 Android EhViewer SQLite 备份单向导入本地收藏与阅读历史
+            Button {
+                vm.showAndroidBackupPicker = true
+            } label: {
+                HStack {
+                    Text("导入 Android EhViewer 备份 (.db)")
+                    Spacer()
+                    if vm.isInspectingAndroidBackup {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                    }
+                }
+            }
+            .disabled(vm.isInspectingAndroidBackup || vm.isImportingAndroidBackup)
+            .fileImporter(
+                isPresented: $vm.showAndroidBackupPicker,
+                allowedContentTypes: AndroidBackupImporter.supportedContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                vm.handleAndroidBackupSelection(result)
+            }
+            .sheet(item: $vm.androidBackupPreview) { preview in
+                AndroidBackupPreviewSheet(
+                    preview: preview,
+                    isImporting: vm.isImportingAndroidBackup,
+                    onConfirm: { importFavorites, importHistory in
+                        vm.confirmAndroidBackupImport(
+                            importFavorites: importFavorites,
+                            importHistory: importHistory
+                        )
+                    },
+                    onCancel: {
+                        vm.androidBackupPreview = nil
+                    }
+                )
+            }
+
+            if let msg = vm.androidBackupResultMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -851,6 +929,7 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("关于 EhViewer")
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -989,31 +1068,6 @@ SOFTWARE.
                 license: "MIT",
                 licenseText: """
 Copyright (c) 2016 Nabil Chatbi
-
-Permission is hereby granted, free of charge, to any person obtaining a copy \
-of this software and associated documentation files (the "Software"), to deal \
-in the Software without restriction, including without limitation the rights \
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell \
-copies of the Software, and to permit persons to whom the Software is \
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all \
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR \
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, \
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE \
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER \
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, \
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE \
-SOFTWARE.
-"""
-            ),
-            LicensedLibrary(
-                name: "SDWebImageSwiftUI",
-                license: "MIT",
-                licenseText: """
-Copyright (c) 2019 lizhuoli1126@126.com
 
 Permission is hereby granted, free of charge, to any person obtaining a copy \
 of this software and associated documentation files (the "Software"), to deal \
@@ -1304,727 +1358,3 @@ SOFTWARE.
     }
 }
 
-// MARK: - ViewModel
-
-@MainActor
-@Observable
-class SettingsViewModel {
-    var isLoggedIn = false
-    var hasExAccess = false
-    var displayName: String?
-    var userId: String?
-    var showLogoutConfirm = false
-    var showLogin = false
-    var isSyncingHiddenTags = false
-    var hiddenTagSyncResult: String?
-
-    var gallerySite: Int = 0 {
-        didSet {
-            let newSite = EhSite(rawValue: gallerySite) ?? .eHentai
-            guard newSite != AppSettings.shared.gallerySite else { return }
-            AppSettings.shared.gallerySite = newSite
-            GalleryCache.shared.clearAll()
-            hiddenTagSyncResult = nil
-        }
-    }
-    var listMode: Int = 0 {
-        didSet { AppSettings.shared.listMode = ListMode(rawValue: listMode) ?? .list }
-    }
-    var showJpnTitle: Bool = false {
-        didSet { AppSettings.shared.showJpnTitle = showJpnTitle }
-    }
-    var showTagTranslations: Bool = true {
-        didSet { AppSettings.shared.showTagTranslations = showTagTranslations }
-    }
-    
-    // 标签数据库状态
-    var isUpdatingTagDb = false
-    var tagDbUpdateSuccess = false
-    var tagDbStatus: String {
-        let db = EhTagDatabase.shared
-        if db.isLoaded {
-            if let version = db.version {
-                return AppLocalization.format("已加载 (%@)", String(version.prefix(10)))
-            }
-            return AppLocalization.localized("已加载")
-        }
-        return AppLocalization.localized("未加载")
-    }
-    
-    func updateTagDatabase() async {
-        isUpdatingTagDb = true
-        tagDbUpdateSuccess = false
-        
-        do {
-            try await EhTagDatabase.shared.updateDatabase(forceUpdate: true)
-            await MainActor.run {
-                self.tagDbUpdateSuccess = true
-                self.isUpdatingTagDb = false
-            }
-        } catch {
-            debugLog("[SettingsVM] Failed to update tag database: \(error)")
-            await MainActor.run {
-                self.isUpdatingTagDb = false
-            }
-        }
-    }
-    
-    var domainFronting: Bool = false {
-        didSet { AppSettings.shared.domainFronting = domainFronting }
-    }
-    var dnsOverHttps: Bool = false {
-        didSet { AppSettings.shared.dnsOverHttps = dnsOverHttps }
-    }
-    var builtInHosts: Bool = false {
-        didSet { AppSettings.shared.builtInHosts = builtInHosts }
-    }
-    var preloadImage: Int = 5 {
-        didSet { AppSettings.shared.preloadImage = preloadImage }
-    }
-    var keepScreenOn: Bool = false {
-        didSet { AppSettings.shared.keepScreenOn = keepScreenOn }
-    }
-    var multiThread: Int = 3 {
-        didSet { AppSettings.shared.multiThreadDownload = multiThread }
-    }
-    var downloadTimeout: Int = 60 {
-        didSet { AppSettings.shared.downloadTimeout = downloadTimeout }
-    }
-    var downloadDelay: Int = 0 {
-        didSet { AppSettings.shared.downloadDelay = downloadDelay }
-    }
-    var autoPageInterval: Int = 5 {
-        didSet { AppSettings.shared.autoPageInterval = autoPageInterval }
-    }
-    var historyInfoSize: Int = 100 {
-        didSet { AppSettings.shared.historyInfoSize = historyInfoSize }
-    }
-
-    // 日志导出 (连点 5 次版本号触发)
-    var versionTapCount = 0
-    var showLogExport = false
-
-    // 网络诊断状态
-    var isDiagnosing = false
-    var diagnosisResult = ""
-    var diagnosisSuccess = false
-
-    var diskCacheSize: String = AppLocalization.localized("计算中...")
-    var isClearingDiskCache = false
-    @ObservationIgnored private var cacheSizeRequest = 0
-
-    func calculateCacheSize() {
-        guard !isClearingDiskCache else { return }
-        cacheSizeRequest &+= 1
-        let request = cacheSizeRequest
-        Task { [weak self] in
-            let size = await Task.detached(priority: .utility) {
-                Int64(URLCache.shared.currentDiskUsage) + SpiderDen.readCacheUsage()
-            }.value
-            guard let self, self.cacheSizeRequest == request else { return }
-            self.updateCacheSize(size)
-        }
-    }
-
-    private func updateCacheSize(_ bytes: Int64) {
-        let byteFormatter = ByteCountFormatter()
-        byteFormatter.allowedUnits = [.useMB, .useGB]
-        byteFormatter.countStyle = .file
-        diskCacheSize = byteFormatter.string(fromByteCount: bytes)
-    }
-
-    func clearCache() {
-        guard !isClearingDiskCache else { return }
-        isClearingDiskCache = true
-        // Invalidate an older size calculation while deletion is in progress.
-        cacheSizeRequest &+= 1
-        // 清除内存缓存
-        GalleryCache.shared.clearAll()
-        ThumbnailMemoryCache.shared.removeAll()
-        ReaderViewModel.clearDecodedImageCache()
-        Task { [weak self] in
-            let size = await Task.detached(priority: .utility) {
-                URLCache.shared.removeAllCachedResponses()
-                SpiderDen.clearReadCache()
-                return Int64(URLCache.shared.currentDiskUsage) + SpiderDen.readCacheUsage()
-            }.value
-            guard let self else { return }
-            self.updateCacheSize(size)
-            self.isClearingDiskCache = false
-        }
-    }
-
-    var showDownloadDirectoryPicker = false
-    private var downloadLocationRevision = 0
-
-    var downloadPath: String {
-        _ = downloadLocationRevision
-        return DownloadManager.shared.downloadDirectory.path
-    }
-
-    var hasCustomDownloadPath: Bool {
-        _ = downloadLocationRevision
-        return UserDefaults.standard.data(forKey: "downloadDirectoryBookmark") != nil
-            || UserDefaults.standard.string(forKey: "downloadPath")?.isEmpty == false
-    }
-
-    #if os(macOS)
-    func chooseDownloadPath() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.title = AppLocalization.localized("选择下载目录")
-        panel.prompt = AppLocalization.localized("选择")
-
-        if panel.runModal() == .OK, let url = panel.url {
-            applyDownloadDirectory(url)
-        }
-    }
-    #endif
-
-    func handleDownloadDirectorySelection(_ result: Result<[URL], Error>) {
-        do {
-            guard let url = try result.get().first else { return }
-            applyDownloadDirectory(url)
-        } catch {
-            ErrorHandler.shared.handle(error, context: "ChooseDownloadDirectory")
-        }
-    }
-
-    func resetDownloadPath() {
-        Task {
-            await DownloadManager.shared.pauseAllDownloads()
-            DownloadManager.resetDownloadDirectory()
-            downloadLocationRevision &+= 1
-        }
-    }
-
-    private func applyDownloadDirectory(_ url: URL) {
-        Task {
-            await DownloadManager.shared.pauseAllDownloads()
-            do {
-                try DownloadManager.setDownloadDirectory(url)
-                downloadLocationRevision &+= 1
-            } catch {
-                ErrorHandler.shared.handle(error, context: "SetDownloadDirectory")
-            }
-        }
-    }
-
-    init() {
-        // 从 AppSettings 加载初始值到 stored properties
-        // (didSet 不会在 init 中触发，所以这些赋值不会写回 AppSettings)
-        gallerySite = AppSettings.shared.gallerySite.rawValue
-        listMode = AppSettings.shared.listMode.rawValue
-        showJpnTitle = AppSettings.shared.showJpnTitle
-        showTagTranslations = AppSettings.shared.showTagTranslations
-        domainFronting = AppSettings.shared.domainFronting
-        dnsOverHttps = AppSettings.shared.dnsOverHttps
-        builtInHosts = AppSettings.shared.builtInHosts
-        preloadImage = AppSettings.shared.preloadImage
-        keepScreenOn = AppSettings.shared.keepScreenOn
-        multiThread = AppSettings.shared.multiThreadDownload
-        downloadTimeout = AppSettings.shared.downloadTimeout
-        downloadDelay = AppSettings.shared.downloadDelay
-        autoPageInterval = AppSettings.shared.autoPageInterval
-        historyInfoSize = AppSettings.shared.historyInfoSize
-        
-        checkLoginState()
-        calculateCacheSize()
-    }
-
-    func checkLoginState() {
-        let ehCookies = HTTPCookieStorage.shared.cookies(for: URL(string: "https://e-hentai.org")!) ?? []
-        isLoggedIn = ehCookies.contains { $0.name == "ipb_member_id" }
-
-        // ExH 访问权限: 只要已登录(有 memberId + passHash)就允许切换到 ExHentai
-        // igneous Cookie 只有首次访问 exhentai.org 后才会被种下
-        // Android 端同样允许已登录用户自由切换站点
-        let exCookies = HTTPCookieStorage.shared.cookies(for: URL(string: "https://exhentai.org")!) ?? []
-        let hasIgneous = exCookies.contains { $0.name == "igneous" && !$0.value.isEmpty && $0.value != "mystery" }
-        hasExAccess = isLoggedIn || hasIgneous
-
-        // 加载保存的用户信息
-        displayName = AppSettings.shared.displayName
-        userId = AppSettings.shared.userId
-
-        // 如果没有保存 UID，尝试从 Cookie 读取
-        if userId == nil || userId?.isEmpty == true {
-            if let memberId = ehCookies.first(where: { $0.name == "ipb_member_id" })?.value {
-                userId = memberId
-                AppSettings.shared.userId = memberId
-            }
-        }
-    }
-
-    func syncHiddenTags() async {
-        guard !isSyncingHiddenTags else { return }
-        isSyncingHiddenTags = true
-        hiddenTagSyncResult = nil
-        defer { isSyncingHiddenTags = false }
-
-        do {
-            let list = try await EhAPI.shared.getWatchedList(
-                url: EhURL.myTagsUrl(for: AppSettings.shared.gallerySite)
-            )
-            let hiddenTags = list.userTags.filter(\.hidden).map(\.tagName)
-            AppSettings.shared.blockedTags.append(contentsOf: hiddenTags)
-            hiddenTagSyncResult = hiddenTags.isEmpty
-                ? AppLocalization.localized("没有屏蔽项")
-                : AppLocalization.format("已同步 %lld 项", hiddenTags.count)
-        } catch {
-            hiddenTagSyncResult = AppLocalization.localized("同步失败")
-            debugLog("[SettingsVM] 同步我的标签失败: \(error)")
-        }
-    }
-
-    func logout() {
-        // 清除所有 EH 相关 Cookie
-        let storage = HTTPCookieStorage.shared
-        for domain in ["e-hentai.org", "exhentai.org", ".e-hentai.org", ".exhentai.org"] {
-            if let cookies = storage.cookies(for: URL(string: "https://\(domain)")!) {
-                for cookie in cookies { storage.deleteCookie(cookie) }
-            }
-        }
-        isLoggedIn = false
-        hasExAccess = false
-        displayName = nil
-        userId = nil
-        AppSettings.shared.isLogin = false
-        AppSettings.shared.displayName = nil
-        AppSettings.shared.userId = nil
-        AppSettings.shared.avatar = nil
-    }
-    
-    /// 网络诊断
-    func runNetworkDiagnostics() {
-        guard !isDiagnosing else { return }
-        isDiagnosing = true
-        diagnosisResult = ""
-        diagnosisSuccess = false
-        
-        Task {
-            var results: [String] = []
-            var allSuccess = true
-            
-            // 1. DNS 解析测试
-            let hosts = ["e-hentai.org", "exhentai.org"]
-            for host in hosts {
-                let hostRef = CFHostCreateWithName(nil, host as CFString).takeRetainedValue()
-                var resolved = DarwinBoolean(false)
-                CFHostStartInfoResolution(hostRef, .addresses, nil)
-                if let addresses = CFHostGetAddressing(hostRef, &resolved)?.takeUnretainedValue() as? [Data], !addresses.isEmpty {
-                    // 提取 IP 地址
-                    if let addr = addresses.first {
-                        var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                        addr.withUnsafeBytes { ptr in
-                            let sockaddr = ptr.bindMemory(to: sockaddr.self).baseAddress!
-                            getnameinfo(sockaddr, socklen_t(addr.count), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST)
-                        }
-                        let ip = String(cString: hostname)
-                        results.append("✓ \(host) → \(ip)")
-                    }
-                } else {
-                    results.append(AppLocalization.format("✗ %@ DNS 解析失败", host))
-                    allSuccess = false
-                }
-            }
-            
-            // 2. HTTPS 连接测试
-            for host in hosts {
-                let url = URL(string: "https://\(host)/")!
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 10
-                request.httpMethod = "HEAD"
-                
-                do {
-                    let (_, response) = try await URLSession.shared.data(for: request)
-                    if let httpResponse = response as? HTTPURLResponse {
-                        if httpResponse.statusCode == 200 || httpResponse.statusCode == 302 {
-                            results.append(AppLocalization.format("✓ %@ HTTPS 连接正常", host))
-                        } else {
-                            results.append(AppLocalization.format("⚠ %@ HTTP %lld", host, httpResponse.statusCode))
-                        }
-                    }
-                } catch let error as NSError {
-                    if error.domain == NSURLErrorDomain {
-                        switch error.code {
-                        case NSURLErrorTimedOut:
-                            results.append(AppLocalization.format("✗ %@ 连接超时", host))
-                        case NSURLErrorCannotConnectToHost:
-                            results.append(AppLocalization.format("✗ %@ 无法连接", host))
-                        case NSURLErrorSecureConnectionFailed:
-                            results.append(AppLocalization.format("✗ %@ TLS 错误 (可能被阻断)", host))
-                        case NSURLErrorServerCertificateUntrusted:
-                            results.append(AppLocalization.format("✗ %@ 证书不受信任", host))
-                        default:
-                            results.append(AppLocalization.format("✗ %@ 错误: %@", host, error.localizedDescription))
-                        }
-                    } else {
-                        results.append(AppLocalization.format("✗ %@ 错误: %@", host, error.localizedDescription))
-                    }
-                    allSuccess = false
-                }
-            }
-            
-            // 3. 代理检测
-            #if os(iOS)
-            let proxySettings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]
-            if let httpProxy = proxySettings?["HTTPProxy"] as? String, !httpProxy.isEmpty {
-                results.append(AppLocalization.format("ℹ 检测到 HTTP 代理: %@", httpProxy))
-            }
-            #endif
-            
-            await MainActor.run {
-                self.diagnosisResult = results.joined(separator: "\n")
-                self.diagnosisSuccess = allSuccess
-                self.isDiagnosing = false
-            }
-        }
-    }
-
-    // MARK: - 下载管理 (对齐 Android)
-
-    // MARK: - 恢复/清理 状态
-    var isRestoring = false
-    var restoreResultMessage: String?
-    var isCleaning = false
-    var cleanResultMessage: String?
-    var showCleanConfirm = false
-    var cleanOrphanCount = 0
-    var cleanOrphanSize: String = ""
-
-    /// 恢复下载项目 (对齐 Android: RestoreDownloadPreference)
-    /// 扫描下载目录中的 .ehviewer 文件，将不在数据库中的画廊重新加入下载记录
-    func restoreDownloadItems() {
-        guard !isRestoring else { return }
-        isRestoring = true
-        restoreResultMessage = nil
-
-        Task {
-            let downloadDir = DownloadManager.shared.downloadDirectory
-            var restoredCount = 0
-            var errorCount = 0
-
-            let fm = FileManager.default
-            guard let contents = try? fm.contentsOfDirectory(
-                at: downloadDir, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                await MainActor.run {
-                    self.restoreResultMessage = AppLocalization.localized("无法读取下载目录")
-                    self.isRestoring = false
-                }
-                return
-            }
-
-            // 获取数据库中已有的 gid 集合
-            let existingGids: Set<Int64>
-            do {
-                let records = try EhDatabase.shared.getAllDownloads()
-                existingGids = Set(records.map { $0.gid })
-            } catch {
-                await MainActor.run {
-                    self.restoreResultMessage = AppLocalization.format("数据库读取失败: %@", error.localizedDescription)
-                    self.isRestoring = false
-                }
-                return
-            }
-
-            for dir in contents where dir.hasDirectoryPath {
-                let ehviewerFile = dir.appendingPathComponent(".ehviewer")
-                guard fm.fileExists(atPath: ehviewerFile.path) else { continue }
-
-                // 读取 SpiderInfo 以获取 gid/token/pages
-                guard let spiderInfo = SpiderInfoFile.read(from: dir) else { continue }
-                guard spiderInfo.gid > 0, !spiderInfo.token.isEmpty else { continue }
-
-                // 跳过已在数据库中的
-                if existingGids.contains(spiderInfo.gid) { continue }
-
-                // 从目录名提取标题: 格式为 "gid-title"
-                let dirName = dir.lastPathComponent
-                let prefix = "\(spiderInfo.gid)-"
-                let title = dirName.hasPrefix(prefix) ? String(dirName.dropFirst(prefix.count)) : dirName
-
-                // 统计已下载页数
-                let imageFiles = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))
-                    .map { $0.filter { url in
-                        let ext = url.pathExtension.lowercased()
-                        return ["jpg", "jpeg", "png", "gif", "webp"].contains(ext)
-                    }.count } ?? 0
-
-                let record = DownloadRecord(
-                    gid: spiderInfo.gid,
-                    token: spiderInfo.token,
-                    title: title,
-                    pages: spiderInfo.pages,
-                    state: imageFiles >= spiderInfo.pages ? DownloadManager.stateFinish : DownloadManager.stateNone,
-                    date: Date()
-                )
-
-                do {
-                    try EhDatabase.shared.insertDownload(record)
-                    restoredCount += 1
-                } catch {
-                    errorCount += 1
-                }
-            }
-
-            await MainActor.run {
-                if restoredCount > 0 {
-                    let restored = AppLocalization.format("成功恢复 %lld 个下载项目", restoredCount)
-                    self.restoreResultMessage = errorCount > 0
-                        ? restored + AppLocalization.format(" (%lld 个失败)", errorCount)
-                        : restored
-                } else {
-                    self.restoreResultMessage = AppLocalization.localized("没有需要恢复的下载项目")
-                }
-                self.isRestoring = false
-            }
-        }
-    }
-
-    /// 清除冗余数据 (对齐 Android: CleanRedundancyPreference)
-    /// 扫描下载目录，找出不在数据库记录中的孤立文件夹，提示用户确认删除
-    func cleanRedundancy() {
-        guard !isCleaning else { return }
-        isCleaning = true
-        cleanResultMessage = nil
-
-        Task {
-            let downloadDir = DownloadManager.shared.downloadDirectory
-            let fm = FileManager.default
-
-            guard let contents = try? fm.contentsOfDirectory(
-                at: downloadDir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("无法读取下载目录")
-                    self.isCleaning = false
-                }
-                return
-            }
-
-            // 获取数据库中所有 gid
-            let dbGids: Set<Int64>
-            do {
-                let records = try EhDatabase.shared.getAllDownloads()
-                dbGids = Set(records.map { $0.gid })
-            } catch {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("数据库读取失败")
-                    self.isCleaning = false
-                }
-                return
-            }
-
-            // 找出孤立目录 (目录名以 gid- 开头，但 gid 不在数据库中)
-            var orphanDirs: [URL] = []
-            var totalSize: Int64 = 0
-            for dir in contents where dir.hasDirectoryPath {
-                let dirName = dir.lastPathComponent
-                // 尝试提取 gid (格式: "gid-title")
-                if let dashRange = dirName.firstIndex(of: "-"),
-                   let gid = Int64(dirName[dirName.startIndex..<dashRange]) {
-                    if !dbGids.contains(gid) {
-                        orphanDirs.append(dir)
-                        // 计算目录大小
-                        if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) {
-                            let fileURLs = enumerator.allObjects.compactMap { $0 as? URL }
-                            for fileURL in fileURLs {
-                                let size = (try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
-                                totalSize += Int64(size)
-                            }
-                        }
-                    }
-                }
-            }
-
-            let formatter = ByteCountFormatter()
-            formatter.allowedUnits = [.useMB, .useGB]
-            formatter.countStyle = .file
-            let sizeStr = formatter.string(fromByteCount: totalSize)
-
-            await MainActor.run {
-                if orphanDirs.isEmpty {
-                    self.cleanResultMessage = AppLocalization.localized("没有冗余数据")
-                    self.isCleaning = false
-                } else {
-                    self.cleanOrphanCount = orphanDirs.count
-                    self.cleanOrphanSize = sizeStr
-                    self.showCleanConfirm = true
-                    // isCleaning 保持 true 直到用户确认或取消
-                }
-            }
-        }
-    }
-
-    /// 确认清除冗余数据 — 实际删除孤立目录
-    func confirmCleanRedundancy() {
-        Task {
-            let downloadDir = DownloadManager.shared.downloadDirectory
-            let fm = FileManager.default
-
-            guard let contents = try? fm.contentsOfDirectory(
-                at: downloadDir, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("清除失败")
-                    self.isCleaning = false
-                }
-                return
-            }
-
-            let dbGids: Set<Int64>
-            do {
-                let records = try EhDatabase.shared.getAllDownloads()
-                dbGids = Set(records.map { $0.gid })
-            } catch {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("清除失败")
-                    self.isCleaning = false
-                }
-                return
-            }
-
-            var deletedCount = 0
-            for dir in contents where dir.hasDirectoryPath {
-                let dirName = dir.lastPathComponent
-                if let dashRange = dirName.firstIndex(of: "-"),
-                   let gid = Int64(dirName[dirName.startIndex..<dashRange]),
-                   !dbGids.contains(gid) {
-                    try? fm.removeItem(at: dir)
-                    deletedCount += 1
-                }
-            }
-
-            await MainActor.run {
-                self.cleanResultMessage = AppLocalization.format("已清除 %lld 个冗余目录", deletedCount)
-                self.isCleaning = false
-            }
-        }
-    }
-
-    func cancelClean() {
-        isCleaning = false
-        cleanResultMessage = nil
-    }
-
-    /// 清除内存缓存
-    func clearMemoryCache() {
-        GalleryCache.shared.clearAll()
-        ThumbnailMemoryCache.shared.removeAll()
-        ReaderViewModel.clearDecodedImageCache()
-    }
-
-    // MARK: - 数据导出/导入 (对齐 Android: ExportDataPreference / ImportDataPreference)
-
-    var showImportPicker = false
-    var showExportSuccess = false
-
-    /// 仅导入导出当前 Apple 平台确实使用的设置。除避免把 Android 遗留项
-    /// 再次带回外，也防止任意 JSON 写入应用的其他 UserDefaults 键。
-    private static let portableSettingKeys: Set<String> = [
-        "gallery_site", "multi_thread_download", "preload_image",
-        "download_delay", "download_timeout", "download_origin_image",
-        "read_cache_size", "list_mode", "show_jpn_title",
-        "show_tag_translations", "show_gallery_comment", "show_gallery_pages",
-        "show_gallery_rating", "wide_screen_list_mode", "default_categories",
-        "blocked_gallery_tags", "reading_direction", "page_scaling",
-        "start_position", "keep_screen_on", "reading_fullscreen",
-        "gallery_show_clock", "gallery_show_progress", "gallery_show_battery",
-        "show_page_interval", "auto_page_interval", "default_favorite_2",
-        "fix_thumb_url", "enable_secure", "security_delay", "history_info_size",
-        "app_language", "accent_color", "theme", "launch_page",
-    ]
-
-    /// 导出数据: 将 UserDefaults 设置导出为 JSON
-    func exportData() {
-        let defaults = UserDefaults.standard
-
-        var exportDict: [String: Any] = [:]
-        for key in Self.portableSettingKeys {
-            if let value = defaults.object(forKey: key) {
-                exportDict[key] = value
-            }
-        }
-
-        // 收藏夹名称
-        for i in 0..<10 {
-            if let name = defaults.string(forKey: "fav_cat_\(i)") {
-                exportDict["fav_cat_\(i)"] = name
-            }
-        }
-
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: exportDict, options: .prettyPrinted) else {
-            return
-        }
-
-        #if os(iOS)
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("ehviewer_settings.json")
-        try? jsonData.write(to: tempURL)
-
-        let activityVC = UIActivityViewController(activityItems: [tempURL], applicationActivities: nil)
-        if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-           let rootVC = windowScene.windows.first?.rootViewController {
-            rootVC.present(activityVC, animated: true)
-        }
-        #else
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "ehviewer_settings.json"
-        panel.title = AppLocalization.localized("导出设置")
-        if panel.runModal() == .OK, let url = panel.url {
-            try? jsonData.write(to: url)
-        }
-        #endif
-    }
-
-    /// 导入数据
-    func importData() {
-        showImportPicker = true
-    }
-
-    func handleImport(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let url = urls.first else { return }
-
-        guard url.startAccessingSecurityScopedResource() else { return }
-        defer { url.stopAccessingSecurityScopedResource() }
-
-        guard let data = try? Data(contentsOf: url),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
-        }
-
-        let defaults = UserDefaults.standard
-        for (key, value) in dict {
-            let isFavoriteName = (0..<10).contains { key == "fav_cat_\($0)" }
-            guard Self.portableSettingKeys.contains(key) || isFavoriteName else { continue }
-            defaults.set(value, forKey: key)
-        }
-
-        // 重新加载 ViewModel 的存储属性
-        gallerySite = AppSettings.shared.gallerySite.rawValue
-        listMode = AppSettings.shared.listMode.rawValue
-        showJpnTitle = AppSettings.shared.showJpnTitle
-        showTagTranslations = AppSettings.shared.showTagTranslations
-        domainFronting = AppSettings.shared.domainFronting
-        dnsOverHttps = AppSettings.shared.dnsOverHttps
-        builtInHosts = AppSettings.shared.builtInHosts
-        preloadImage = AppSettings.shared.preloadImage
-        keepScreenOn = AppSettings.shared.keepScreenOn
-        multiThread = AppSettings.shared.multiThreadDownload
-        downloadTimeout = AppSettings.shared.downloadTimeout
-        downloadDelay = AppSettings.shared.downloadDelay
-        autoPageInterval = AppSettings.shared.autoPageInterval
-        historyInfoSize = AppSettings.shared.historyInfoSize
-    }
-}
-
-#Preview {
-    SettingsView()
-}

@@ -36,7 +36,7 @@ public enum LogLevel: String, Sendable {
 
 /// 线程安全的日志管理器
 /// 同时输出到 OSLog (系统统一日志) 和沙盒文件 (用户可导出)
-public final class LogManager: Sendable {
+nonisolated public final class LogManager: Sendable {
     public static let shared = LogManager()
 
     /// 日志文件目录
@@ -224,7 +224,7 @@ public final class LogManager: Sendable {
 
     private func systemInfo() -> String {
         #if os(iOS)
-        return "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+        return "iOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
         #else
         return "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
         #endif

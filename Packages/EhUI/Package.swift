@@ -4,8 +4,8 @@ import PackageDescription
 let package = Package(
     name: "EhUI",
     platforms: [
-        .iOS(.v17),
-        .macOS(.v14),
+        .iOS("26.0"),
+        .macOS("26.0"),
     ],
     products: [
         .library(name: "EhUI", targets: ["EhUI"]),
@@ -16,7 +16,6 @@ let package = Package(
         .package(path: "../EhParser"),
         .package(path: "../EhSpider"),
         .package(path: "../EhDownload"),
-        .package(url: "https://github.com/SDWebImage/SDWebImageSwiftUI.git", from: "3.1.0"),
     ],
     targets: [
         .target(
@@ -30,7 +29,6 @@ let package = Package(
                 .product(name: "EhParser", package: "EhParser"),
                 .product(name: "EhSpider", package: "EhSpider"),
                 .product(name: "EhDownload", package: "EhDownload"),
-                .product(name: "SDWebImageSwiftUI", package: "SDWebImageSwiftUI"),
             ],
             path: "Sources"
         ),

@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 import EhModels
 import EhDownload
 import EhDatabase
@@ -63,6 +64,10 @@ struct DownloadsView: View {
     @State private var pendingDeleteTask: DownloadTask?
     @State private var showMoveLabelSheet = false
     @State private var showGalleryUpdates = false
+    @State private var isExportingZip = false
+    @State private var showOfflineImporter = false
+    @State private var isImportingOffline = false
+    @State private var offlineImportResultMessage: String?
 
     // MARK: - 标签管理
     @State private var showNewLabelAlert = false
@@ -73,9 +78,10 @@ struct DownloadsView: View {
     @State private var showDeleteLabelConfirm = false
     @State private var deletingLabel: DownloadLabelRecord?
 
-    // MARK: - 阅读器 (fullScreenCover 呈现，隐藏导航栏)
+    // MARK: - 阅读器与分享
     #if os(iOS)
     @State private var readerGallery: GalleryInfo?
+    @State private var shareZipItem: ShareableZipItem?
     #else
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -136,6 +142,7 @@ struct DownloadsView: View {
             .zIndex(10)
         }
         .navigationTitle("下载")
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             .searchableWhen(!isPushed, text: $searchText, prompt: "搜索下载")
@@ -152,6 +159,33 @@ struct DownloadsView: View {
                 batchMoveLabelSheet
             }
             .sheet(isPresented: $showGalleryUpdates) { GalleryUpdatesView() }
+            #if os(iOS)
+            .sheet(item: $shareZipItem) { item in
+                SystemShareSheet(items: [item.url])
+            }
+            #endif
+            .fileImporter(
+                isPresented: $showOfflineImporter,
+                allowedContentTypes: OfflineGalleryImporter.supportedContentTypes,
+                allowsMultipleSelection: true
+            ) { result in
+                handleOfflineImport(result)
+            }
+            .alert("离线导入", isPresented: Binding(
+                get: { offlineImportResultMessage != nil },
+                set: { if !$0 { offlineImportResultMessage = nil } }
+            )) {
+                Button("好", role: .cancel) { offlineImportResultMessage = nil }
+            } message: {
+                Text(offlineImportResultMessage ?? "")
+            }
+            .overlay {
+                if isExportingZip || isImportingOffline {
+                    ProgressView(isImportingOffline ? "正在导入离线漫画…" : "正在打包纯图片 ZIP…")
+                        .padding(20)
+                        .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                }
+            }
             // 批量删除确认
             .confirmationDialog("确认删除 \(selectedGids.count) 个下载？", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
                 Button("仅删除记录", role: .destructive) {
@@ -437,6 +471,13 @@ struct DownloadsView: View {
                 Divider()
 
                 Button {
+                    showOfflineImporter = true
+                } label: {
+                    Label("导入离线漫画 (文件夹 / ZIP / CBZ)", systemImage: "folder.badge.plus")
+                }
+                .disabled(isImportingOffline)
+
+                Button {
                     isSelectMode = true
                     selectedGids.removeAll()
                 } label: {
@@ -490,65 +531,26 @@ struct DownloadsView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-            ForEach(filteredTasks, id: \.gallery.gid) { task in
-                if isSelectMode {
-                    HStack(spacing: 12) {
-                        Image(systemName: selectedGids.contains(task.gallery.gid) ? "checkmark.circle.fill" : "circle")
-                            .font(.title3)
-                            .foregroundStyle(selectedGids.contains(task.gallery.gid) ? Color.accentColor : Color.secondary)
-
-                        DownloadTaskRow(
-                            task: task,
-                            fileSize: vm.fileSizes[task.gallery.gid],
-                            showsInlineControl: false,
-                            onPause: { vm.pauseTask(gid: task.gallery.gid) },
-                            onResume: { vm.resumeTask(gid: task.gallery.gid) },
-                            onRequestDelete: { pendingDeleteTask = task }
-                        )
-                    }
-                    .contentShape(Rectangle())
-                    // DownloadTaskRow 自身还有右键/滑动手势；选择手势
-                    // 使用高优先级，确保点整行而不是只点圆圈都能选中。
-                    .highPriorityGesture(
-                        TapGesture().onEnded { toggleSelection(gid: task.gallery.gid) }
-                    )
-                } else {
-                    // 点击打开阅读器 (使用 fullScreenCover 避免导航栏残留)
-                    DownloadTaskRow(
-                        task: task,
-                        fileSize: vm.fileSizes[task.gallery.gid],
-                        onOpen: {
-                        #if os(iOS)
-                        let route = ReaderWindowRoute(
-                            gid: task.gallery.gid,
-                            token: task.gallery.token,
-                            pages: task.gallery.pages,
-                            previewSet: nil,
-                            initialPage: nil
-                        )
-                        if let readerPresentationAction {
-                            readerPresentationAction.present(route)
-                        } else {
-                            readerGallery = task.gallery
-                        }
-                        #else
-                        openWindow(value: ReaderWindowRoute(
-                            gid: task.gallery.gid,
-                            token: task.gallery.token,
-                            pages: task.gallery.pages,
-                            previewSet: nil,
-                            initialPage: nil
-                        ))
-                        #endif
-                        },
-                        onPause: { vm.pauseTask(gid: task.gallery.gid) },
-                        onResume: { vm.resumeTask(gid: task.gallery.gid) },
-                        onRequestDelete: { pendingDeleteTask = task }
-                    )
+            if #available(iOS 27.0, macOS 27.0, *) {
+                ForEach(filteredTasks, id: \.gallery.gid) { task in
+                    downloadListRow(task)
+                }
+                .reorderable()
+            } else {
+                ForEach(filteredTasks, id: \.gallery.gid) { task in
+                    downloadListRow(task)
+                }
+                .onMove { source, destination in
+                    guard canReorderDownloads else { return }
+                    handleLegacyMove(from: source, to: destination)
                 }
             }
         }
+        .adaptiveDownloadReorderContainer(isEnabled: canReorderDownloads) { movingIDs, before in
+            Task { await vm.reorder(moving: movingIDs, before: before) }
+        }
         .listStyle(.plain)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         #if os(iOS)
         .fullScreenCover(item: $readerGallery) { gallery in
             ImageReaderView(gid: gallery.gid, token: gallery.token, pages: gallery.pages)
@@ -581,6 +583,7 @@ struct DownloadsView: View {
                 }
             }
             .navigationTitle("移动到标签")
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -594,6 +597,125 @@ struct DownloadsView: View {
     }
 
     // MARK: - 辅助
+
+    private var canReorderDownloads: Bool {
+        !isSelectMode && selectedLabel == nil && statusFilter == .all && searchText.isEmpty && !vm.isReordering
+    }
+
+    @ViewBuilder
+    private func downloadListRow(_ task: DownloadTask) -> some View {
+        if isSelectMode {
+            HStack(spacing: 12) {
+                Image(systemName: selectedGids.contains(task.gallery.gid) ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(selectedGids.contains(task.gallery.gid) ? Color.accentColor : Color.secondary)
+
+                DownloadTaskRow(
+                    task: task,
+                    fileSize: vm.fileSizes[task.gallery.gid],
+                    showsInlineControl: false,
+                    isSelectMode: true,
+                    onPause: { vm.pauseTask(gid: task.gallery.gid) },
+                    onResume: { vm.resumeTask(gid: task.gallery.gid) },
+                    onRequestDelete: { pendingDeleteTask = task }
+                )
+                .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { toggleSelection(gid: task.gallery.gid) }
+        } else {
+            // 点击打开阅读器 (使用 fullScreenCover 避免导航栏残留)
+            DownloadTaskRow(
+                task: task,
+                fileSize: vm.fileSizes[task.gallery.gid],
+                onOpen: {
+                    #if os(iOS)
+                    let route = ReaderWindowRoute(
+                        gid: task.gallery.gid,
+                        token: task.gallery.token,
+                        pages: task.gallery.pages,
+                        previewSet: nil,
+                        initialPage: nil
+                    )
+                    if let readerPresentationAction {
+                        readerPresentationAction.present(route)
+                    } else {
+                        readerGallery = task.gallery
+                    }
+                    #else
+                    openWindow(value: ReaderWindowRoute(
+                        gid: task.gallery.gid,
+                        token: task.gallery.token,
+                        pages: task.gallery.pages,
+                        previewSet: nil,
+                        initialPage: nil
+                    ))
+                    #endif
+                },
+                onShareZip: task.state == DownloadManager.stateFinish ? { shareTaskAsZip(task) } : nil,
+                onPause: { vm.pauseTask(gid: task.gallery.gid) },
+                onResume: { vm.resumeTask(gid: task.gallery.gid) },
+                onRequestDelete: { pendingDeleteTask = task }
+            )
+        }
+    }
+
+    private func shareTaskAsZip(_ task: DownloadTask) {
+        guard !isExportingZip else { return }
+        isExportingZip = true
+        let gid = task.gallery.gid
+        let title = task.gallery.bestTitle
+        let directory = DownloadManager.shared.galleryDirectory(gid: gid, title: title)
+        Task {
+            defer { isExportingZip = false }
+            do {
+                let zipURL = try await Task.detached(priority: .userInitiated) {
+                    try GalleryZipExporter.createPureImageZip(from: directory, gid: gid, title: title)
+                }.value
+                #if os(iOS)
+                shareZipItem = ShareableZipItem(url: zipURL)
+                #else
+                MacSharePresenter.presentSharePicker(for: zipURL)
+                #endif
+            } catch {
+                ErrorHandler.shared.handle(error, context: "ShareDownloadZip")
+            }
+        }
+    }
+
+    private func handleOfflineImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            ErrorHandler.shared.handle(error, context: "OfflineGalleryImport")
+        case .success(let urls):
+            guard !urls.isEmpty, !isImportingOffline else { return }
+            let targetLabel = (selectedLabel?.isEmpty == false) ? selectedLabel : nil
+            isImportingOffline = true
+            Task {
+                defer { isImportingOffline = false }
+                let summary = await OfflineGalleryImporter.importItems(from: urls, label: targetLabel)
+                await vm.loadTasks()
+                if summary.imported.isEmpty, let firstFailure = summary.failures.first {
+                    offlineImportResultMessage = "导入失败：\(firstFailure.name)（\(firstFailure.reason)）"
+                } else if summary.failures.isEmpty {
+                    offlineImportResultMessage = "已成功导入 \(summary.imported.count) 部离线漫画（共 \(summary.totalPages) 页）。"
+                } else {
+                    let failedNames = summary.failures.map { "\($0.name)：\($0.reason)" }.joined(separator: "\n")
+                    offlineImportResultMessage = "已导入 \(summary.imported.count) 部（共 \(summary.totalPages) 页），以下项目未导入：\n\(failedNames)"
+                }
+            }
+        }
+    }
+
+    private func handleLegacyMove(from source: IndexSet, to destination: Int) {
+        let tasks = filteredTasks
+        let movingIDs = source.compactMap { index in
+            tasks.indices.contains(index) ? tasks[index].gallery.gid : nil
+        }
+        guard !movingIDs.isEmpty else { return }
+        let beforeID = destination < tasks.count ? tasks[destination].gallery.gid : nil
+        Task { await vm.reorder(moving: movingIDs, before: beforeID) }
+    }
 
     private func toggleSelection(gid: Int64) {
         if selectedGids.contains(gid) {
@@ -711,7 +833,9 @@ struct DownloadTaskRow: View {
     let task: DownloadTask
     let fileSize: Int64?
     var showsInlineControl = true
+    var isSelectMode = false
     var onOpen: (() -> Void)?
+    var onShareZip: (() -> Void)? = nil
     let onPause: () -> Void
     let onResume: () -> Void
     let onRequestDelete: () -> Void
@@ -769,7 +893,7 @@ struct DownloadTaskRow: View {
                 }
             }
 
-            if showsInlineControl, task.state != DownloadManager.stateFinish {
+            if showsInlineControl, !isSelectMode, task.state != DownloadManager.stateFinish {
                 Button {
                     isActive ? onPause() : onResume()
                 } label: {
@@ -786,68 +910,84 @@ struct DownloadTaskRow: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { onOpen?() }
+        .onTapGesture {
+            if !isSelectMode { onOpen?() }
+        }
         .contextMenu {
-            // 暂停/恢复
-            if task.state == DownloadManager.stateDownload || task.state == DownloadManager.stateWait {
-                Button {
-                    onPause()
-                } label: {
-                    Label("暂停", systemImage: "pause")
+            if !isSelectMode {
+                // 暂停/恢复
+                if task.state == DownloadManager.stateDownload || task.state == DownloadManager.stateWait {
+                    Button {
+                        onPause()
+                    } label: {
+                        Label("暂停", systemImage: "pause")
+                    }
+                } else if task.state != DownloadManager.stateFinish {
+                    Button {
+                        onResume()
+                    } label: {
+                        Label("继续", systemImage: "play")
+                    }
                 }
-            } else if task.state != DownloadManager.stateFinish {
-                Button {
-                    onResume()
-                } label: {
-                    Label("继续", systemImage: "play")
+
+                if task.state == DownloadManager.stateFinish, let onShareZip {
+                    Button {
+                        onShareZip()
+                    } label: {
+                        Label("隔空投送 / 分享 ZIP", systemImage: "square.and.arrow.up")
+                    }
                 }
-            }
 
-            Divider()
+                Divider()
 
-            // 删除
-            Button(role: .destructive) {
-                onRequestDelete()
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-
-            #if os(macOS)
-            // Mac: 在 Finder 中显示 (Fix A-3: 使用统一路径算法)
-            if task.state == DownloadManager.stateFinish {
-                Button {
-                    let dirName = DownloadManager.galleryDirectoryName(gid: task.gallery.gid, title: task.gallery.bestTitle)
-                    let dir = DownloadManager.shared.downloadDirectory
-                        .appendingPathComponent(dirName)
-                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir.path)
+                // 删除
+                Button(role: .destructive) {
+                    onRequestDelete()
                 } label: {
-                    Label("在 Finder 中显示", systemImage: "folder")
+                    Label("删除", systemImage: "trash")
                 }
+
+                #if os(macOS)
+                // Mac: 在 Finder 中显示 (Fix A-3: 使用统一路径算法)
+                if task.state == DownloadManager.stateFinish {
+                    Button {
+                        let dirName = DownloadManager.galleryDirectoryName(gid: task.gallery.gid, title: task.gallery.bestTitle)
+                        let dir = DownloadManager.shared.downloadDirectory
+                            .appendingPathComponent(dirName)
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir.path)
+                    } label: {
+                        Label("在 Finder 中显示", systemImage: "folder")
+                    }
+                }
+                #endif
             }
-            #endif
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                onRequestDelete()
-            } label: {
-                Label("删除", systemImage: "trash")
+            if !isSelectMode {
+                Button(role: .destructive) {
+                    onRequestDelete()
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
             }
         }
         .swipeActions(edge: .leading) {
-            if task.state == DownloadManager.stateDownload || task.state == DownloadManager.stateWait {
-                Button {
-                    onPause()
-                } label: {
-                    Label("暂停", systemImage: "pause")
+            if !isSelectMode {
+                if task.state == DownloadManager.stateDownload || task.state == DownloadManager.stateWait {
+                    Button {
+                        onPause()
+                    } label: {
+                        Label("暂停", systemImage: "pause")
+                    }
+                    .tint(.orange)
+                } else if task.state != DownloadManager.stateFinish {
+                    Button {
+                        onResume()
+                    } label: {
+                        Label("继续", systemImage: "play")
+                    }
+                    .tint(.green)
                 }
-                .tint(.orange)
-            } else if task.state != DownloadManager.stateFinish {
-                Button {
-                    onResume()
-                } label: {
-                    Label("继续", systemImage: "play")
-                }
-                .tint(.green)
             }
         }
     }
@@ -916,6 +1056,18 @@ class DownloadsViewModel {
     private var refreshTask: Task<Void, Never>?
     private var fileSizeTask: Task<Void, Never>?
     private var refreshTick = 0
+
+    private(set) var isReordering = false
+
+    func reorder(moving ids: [Int64], before destination: Int64?) async {
+        guard !isReordering else { return }
+        isReordering = true
+        defer { isReordering = false }
+        do {
+            try await DownloadManager.shared.reorderDownloads(moving: ids, before: destination)
+            await loadTasks()
+        } catch { ErrorHandler.shared.handle(error, context: "ReorderDownloads") }
+    }
 
     func loadTasks() async {
         let latestTasks = await DownloadManager.shared.getAllTasks()
@@ -1102,6 +1254,27 @@ class DownloadsViewModel {
     private struct FileSizeInput: Sendable {
         let gid: Int64
         let directory: URL
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func adaptiveDownloadReorderContainer(
+        isEnabled: Bool,
+        onReorder: @escaping @MainActor ([Int64], Int64?) -> Void
+    ) -> some View {
+        if #available(iOS 27.0, macOS 27.0, *) {
+            self.reorderContainer(for: DownloadTask.self, itemID: \.gallery.gid, isEnabled: isEnabled) { difference in
+                let before: Int64?
+                switch difference.destination.position {
+                case .before(let id): before = id
+                case .end: before = nil
+                }
+                onReorder(difference.sources, before)
+            }
+        } else {
+            self
+        }
     }
 }
 

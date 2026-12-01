@@ -22,12 +22,14 @@ struct GalleryPreviewsView: View {
     let totalPages: Int
     let galleryPages: Int
     let initialPreviewSet: PreviewSet
+    var onClose: (() -> Void)? = nil
     
     @State private var vm = GalleryPreviewsViewModel()
     @State private var scrollAnchor: Int?
     @State private var pageNavigation = PreviewPageNavigation()
     @State private var scrollRequest: PreviewScrollRequest?
     @State private var isScrubbing = false
+    @Namespace private var pagingGlass
     @State private var showsPageSlider = false
     @State private var sliderPage = 1.0
     @State private var jumpTask: Task<Void, Never>?
@@ -38,6 +40,7 @@ struct GalleryPreviewsView: View {
     @Environment(\.gallerySearchNavigationAction) private var gallerySearchNavigationAction
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     #if os(iOS)
     @State private var readerTarget: ReaderTarget? = nil
     #else
@@ -56,9 +59,9 @@ struct GalleryPreviewsView: View {
 
     private var pageControlHeight: CGFloat {
         #if os(macOS)
-        36
+        32
         #else
-        40
+        44
         #endif
     }
 
@@ -77,12 +80,20 @@ struct GalleryPreviewsView: View {
                 || AppSettings.shared.wideScreenListMode == 1) ? 28 : 8
     }
     
-    init(gid: Int64, token: String, totalPages: Int, galleryPages: Int, initialPreviewSet: PreviewSet) {
+    init(
+        gid: Int64,
+        token: String,
+        totalPages: Int,
+        galleryPages: Int,
+        initialPreviewSet: PreviewSet,
+        onClose: (() -> Void)? = nil
+    ) {
         self.gid = gid
         self.token = token
         self.totalPages = totalPages
         self.galleryPages = galleryPages
         self.initialPreviewSet = initialPreviewSet
+        self.onClose = onClose
     }
     
     var body: some View {
@@ -111,11 +122,12 @@ struct GalleryPreviewsView: View {
                     .id("next-\(nextPage)")
                 }
             }
-            .padding(.bottom, 68)
+            .padding(.bottom, 16)
         }
         // SwiftUI tracks the visible preview identity and its offset when
         // preceding previews are inserted; never scroll to the list's beginning.
         .scrollPosition(id: $scrollAnchor)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .onChange(of: scrollRequest) { _, target in
             guard let target else { return }
             // Explicit alignment also works when the target is already visible
@@ -144,6 +156,7 @@ struct GalleryPreviewsView: View {
         .scrollClipDisabled()
         #endif
         .navigationTitle("预览 (\(galleryPages)张)")
+        .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
@@ -160,7 +173,35 @@ struct GalleryPreviewsView: View {
             pageNavigation.cancel()
             scrollRequest = nil
         }
-        .overlay(alignment: .bottom) { pageControl.padding(.bottom, 16) }
+        // 预览页底部分页控件与弹窗关闭按钮均悬浮于内容之上，不使用实底栏。
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ZStack {
+                pageControl
+                if let onClose {
+                    HStack {
+                        Spacer()
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .modifier(PreviewPagingSurfaceModifier(
+                            shape: Circle(),
+                            reduceMotion: reduceMotion,
+                            reduceTransparency: reduceTransparency
+                        ))
+                        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                        .keyboardShortcut(.cancelAction)
+                        .help("关闭")
+                        .accessibilityLabel("关闭")
+                    }
+                    .padding(.horizontal, 12)
+                }
+            }
+            .padding(.bottom, 10)
+        }
         .overlay {
             if vm.isJumping {
                 ProgressView("加载中...")
@@ -212,65 +253,92 @@ struct GalleryPreviewsView: View {
     }
 
     private var pageControl: some View {
-        HStack(spacing: 10) {
-            if showsPageSlider {
-                Text("\(Int(sliderPage)) / \(vm.pageCount)")
-                    .font(.caption.monospacedDigit())
-                Slider(value: $sliderPage, in: 1...Double(max(2, vm.pageCount)), step: 1) { editing in
-                    isScrubbing = editing
-                    if !editing { jump(to: Int(sliderPage) - 1) }
+        GlassEffectContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                if showsPageSlider {
+                    HStack(spacing: 10) {
+                        Text("\(Int(sliderPage)) / \(vm.pageCount)")
+                            .font(.subheadline.monospacedDigit())
+                            .fixedSize()
+                        Slider(value: $sliderPage, in: 1...Double(max(2, vm.pageCount)), step: 1) { editing in
+                            isScrubbing = editing
+                            if !editing { jump(to: Int(sliderPage) - 1) }
+                        }
+                        .tint(pageControlTint)
+                        .accessibilityLabel("跳转到预览页")
+                        .accessibilityValue("\(Int(sliderPage)) / \(vm.pageCount)")
+                        .disabled(vm.pageCount <= 1)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: 290, minHeight: pageControlHeight)
+                    .modifier(PreviewPagingSurfaceModifier(
+                        shape: Capsule(),
+                        reduceMotion: reduceMotion,
+                        reduceTransparency: reduceTransparency
+                    ))
+                    .glassEffectID("page", in: pagingGlass)
+
+                    pagingButton("关闭", symbol: "xmark") {
+                        showsPageSlider = false
+                    }
+                } else {
+                    pagingButton("上一页", symbol: "chevron.left") {
+                        jump(to: visiblePage - 1)
+                    }
+                    .disabled(visiblePage <= 0)
+
+                    Button {
+                        sliderPage = Double(visiblePage + 1)
+                        showsPageSlider = true
+                    } label: {
+                        Text("\(visiblePage + 1) / \(vm.pageCount)")
+                            .font(.subheadline.monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: pageControlHeight)
+                            .contentShape(.capsule)
+                    }
+                    // Size the complete surface once; glass button styles add
+                    // their own insets outside an already-sized label.
+                    .buttonStyle(.plain)
+                    .modifier(PreviewPagingSurfaceModifier(
+                        shape: Capsule(),
+                        reduceMotion: reduceMotion,
+                        reduceTransparency: reduceTransparency
+                    ))
+                    .glassEffectID("page", in: pagingGlass)
+                    .accessibilityLabel("跳转到预览页")
+                    .accessibilityValue("\(visiblePage + 1) / \(vm.pageCount)")
+                    .accessibilityHint("点击后拖动滑块跳页")
+                    .help("跳转到预览页")
+                    .disabled(vm.pageCount <= 1)
+
+                    pagingButton("下一页", symbol: "chevron.right") {
+                        jump(to: visiblePage + 1)
+                    }
+                    .disabled(visiblePage >= vm.pageCount - 1)
                 }
-                .tint(pageControlTint)
-                .accentColor(pageControlTint)
-                .accessibilityLabel("跳转到预览页")
-                .disabled(vm.pageCount <= 1)
-                Button {
-                    showsPageSlider = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .frame(width: 32, height: pageControlHeight)
-                        .contentShape(.rect)
-                }
-                .accessibilityLabel("关闭")
-            } else {
-                Button { jump(to: visiblePage - 1) } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 32, height: pageControlHeight)
-                        .contentShape(.rect)
-                }
-                .accessibilityLabel("上一页")
-                .disabled(visiblePage <= 0)
-                Button {
-                    sliderPage = Double(visiblePage + 1)
-                    showsPageSlider = true
-                } label: {
-                    Text("\(visiblePage + 1) / \(vm.pageCount)")
-                        .font(.subheadline.monospacedDigit())
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .padding(.horizontal, 4)
-                        .frame(height: pageControlHeight)
-                        .contentShape(.rect)
-                }
-                .accessibilityLabel("跳转到预览页")
-                .accessibilityValue("\(visiblePage + 1) / \(vm.pageCount)")
-                .accessibilityHint("点击后拖动滑块跳页")
-                Button { jump(to: visiblePage + 1) } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(width: 32, height: pageControlHeight)
-                        .contentShape(.rect)
-                }
-                .accessibilityLabel("下一页")
-                .disabled(visiblePage >= vm.pageCount - 1)
             }
         }
-        .buttonStyle(.plain)
-        .controlSize(.regular)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: showsPageSlider)
         .padding(.horizontal, 16)
-        .frame(maxWidth: showsPageSlider ? 290 : nil, minHeight: pageControlHeight, maxHeight: pageControlHeight)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .animation(.snappy(duration: 0.22), value: showsPageSlider)
-        .padding(.horizontal, 56)
+    }
+
+    private func pagingButton(_ title: LocalizedStringKey, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .frame(width: pageControlHeight, height: pageControlHeight)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .modifier(PreviewPagingSurfaceModifier(
+            shape: Circle(),
+            reduceMotion: reduceMotion,
+            reduceTransparency: reduceTransparency
+        ))
+        .accessibilityLabel(Text(title))
+        .help(Text(title))
     }
 
     private func jump(to page: Int) {
@@ -336,10 +404,10 @@ struct GalleryPreviewsView: View {
                     .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
                     
                 case .normal(let normalPreview):
-                    SpritePreviewView(preview: normalPreview)
+                    SpritePreviewView(preview: normalPreview, contentMode: .fit)
                         .frame(
                             width: previewWidth,
-                            height: previewWidth / normalPreview.previewAspectRatio
+                            height: PreviewThumbnailLayout.height(width: previewWidth, aspectRatio: normalPreview.previewAspectRatio)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
@@ -360,6 +428,38 @@ struct GalleryPreviewsView: View {
             previewSet: initialPreviewSet,
             page: preview.position
         )
+    }
+}
+
+/// 预览跳页控件的玻璃材质与降低透明度联动封装。
+/// 开启“降低透明度”时（尤其是 macOS）回退为高对比不透明控件底面，与系统透明度设置保持一致。
+private struct PreviewPagingSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let reduceMotion: Bool
+    let reduceTransparency: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        if reduceTransparency {
+            content
+                .background(Color(nsColor: .controlBackgroundColor), in: shape)
+                .overlay(shape.stroke(Color.primary.opacity(0.16), lineWidth: 1))
+                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+        } else {
+            content
+                .glassEffect(.regular.interactive(!reduceMotion), in: shape)
+        }
+        #else
+        if reduceTransparency {
+            content
+                .background(Color(.secondarySystemBackground), in: shape)
+                .overlay(shape.stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        } else {
+            content
+                .glassEffect(.regular.interactive(!reduceMotion), in: shape)
+        }
+        #endif
     }
 }
 
@@ -387,7 +487,18 @@ private struct PreviewPageBoundary: View {
     }
 }
 
-/// 独立预览图加载后读取真实尺寸，使详情页与完整预览窗口都保持原始比例。
+/// Bound the thumbnail canvas; fit rendering preserves the complete image.
+nonisolated enum PreviewThumbnailLayout {
+    static let maximumHeight: CGFloat = 240
+
+    static func height(width: CGFloat, aspectRatio: CGFloat) -> CGFloat {
+        guard width.isFinite, width > 0 else { return 0 }
+        let ratio = aspectRatio.isFinite && aspectRatio > 0 ? aspectRatio : 2.0 / 3.0
+        return min(width / ratio, maximumHeight)
+    }
+}
+
+/// 独立预览图按真实比例完整缩放，超长图片限制预览高度。
 struct OriginalRatioPreviewImage: View {
     let url: URL?
     let width: CGFloat
@@ -398,6 +509,7 @@ struct OriginalRatioPreviewImage: View {
     var body: some View {
         CachedAsyncImage(
             url: url,
+            animatedContentMode: .fit,
             onImageSize: { size in
                 guard size.width > 0, size.height > 0 else { return }
                 aspectRatio = size.width / size.height
@@ -405,13 +517,14 @@ struct OriginalRatioPreviewImage: View {
         ) { image in
             image
                 .resizable()
-                .aspectRatio(contentMode: .fill)
+                .aspectRatio(contentMode: .fit)
         } placeholder: {
             Color(.tertiarySystemFill)
                 .overlay { ProgressView() }
         }
-        .frame(width: width, height: width / aspectRatio)
+        .frame(width: width, height: PreviewThumbnailLayout.height(width: width, aspectRatio: aspectRatio))
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .onChange(of: url) { _, _ in aspectRatio = 2.0 / 3.0 }
     }
 }
 
@@ -727,8 +840,8 @@ class GalleryPreviewsViewModel {
     @ObservationIgnored private var positionPages: [Int: Int] = [:]
     @ObservationIgnored private var requests: [Int: Task<(PreviewSet, Int), Error>] = [:]
 
-    init(loader: @escaping Loader = { try await EhAPI.shared.getPreviewSet(url: $0) }) {
-        self.loader = loader
+    init(loader: Loader? = nil) {
+        self.loader = loader ?? { try await EhAPI.shared.getPreviewSet(url: $0) }
     }
 
     var previousPage: Int? { lowerPage > 0 ? lowerPage - 1 : nil }

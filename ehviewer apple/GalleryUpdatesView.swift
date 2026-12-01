@@ -18,14 +18,26 @@ final class GalleryUpdateChecker {
     }
 
     struct Dependencies {
-        var context: () -> String = {
-            "\(AppSettings.shared.gallerySite.rawValue):\(EhCookieManager.shared.memberId ?? "guest")"
+        var context: @MainActor () -> String
+        var load: @MainActor (EhSite) async throws -> Candidates
+        var check: @MainActor ([GalleryInfo], EhSite) async throws -> [GalleryVersionCheck]
+        var pause: @MainActor (Duration) async throws -> Void
+
+        init(
+            context: (@MainActor () -> String)? = nil,
+            load: (@MainActor (EhSite) async throws -> Candidates)? = nil,
+            check: (@MainActor ([GalleryInfo], EhSite) async throws -> [GalleryVersionCheck])? = nil,
+            pause: (@MainActor (Duration) async throws -> Void)? = nil
+        ) {
+            self.context = context ?? {
+                "\(AppSettings.shared.gallerySite.rawValue):\(EhCookieManager.shared.memberId ?? "guest")"
+            }
+            self.load = load ?? { try await GalleryUpdateChecker.loadCandidates(site: $0) }
+            self.check = check ?? {
+                try await EhAPI.shared.getGalleryVersionChecks(galleries: $0, site: $1)
+            }
+            self.pause = pause ?? { try await Task.sleep(for: $0) }
         }
-        var load: (EhSite) async throws -> Candidates = { try await GalleryUpdateChecker.loadCandidates(site: $0) }
-        var check: ([GalleryInfo], EhSite) async throws -> [GalleryVersionCheck] = {
-            try await EhAPI.shared.getGalleryVersionChecks(galleries: $0, site: $1)
-        }
-        var pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     }
 
     enum Phase { case idle, preparing, checking, finished, cancelled, failed }
@@ -348,6 +360,7 @@ struct GalleryUpdatesView: View {
                     Button("关闭", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
                 }
             }
+            .centeredSecondaryNavigationTitle()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

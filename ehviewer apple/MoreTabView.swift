@@ -10,10 +10,17 @@ import EhModels
 
 struct MoreTabView: View {
     @State private var path: [Destination] = []
+    @State private var observedSplitDivisionFrame: CGRect?
+    @State private var localToolbarVerticalEdge: HorizontalEdge?
     @Binding private var selectedSection: MainTabView.Tab?
     @Binding private var selectedGallery: GalleryInfo?
 
     private let prefersSplitNavigation: Bool
+    private let externalToolbarVerticalEdge: HorizontalEdge?
+
+    private var effectiveToolbarVerticalEdge: HorizontalEdge? {
+        externalToolbarVerticalEdge ?? localToolbarVerticalEdge
+    }
 
     private enum Destination: Hashable {
         case section(MainTabView.Tab)
@@ -22,10 +29,12 @@ struct MoreTabView: View {
 
     init(
         prefersSplitNavigation: Bool = false,
+        toolbarVerticalEdge: HorizontalEdge? = nil,
         selectedSection: Binding<MainTabView.Tab?> = .constant(nil),
         selectedGallery: Binding<GalleryInfo?> = .constant(nil)
     ) {
         self.prefersSplitNavigation = prefersSplitNavigation
+        self.externalToolbarVerticalEdge = toolbarVerticalEdge
         _selectedSection = selectedSection
         _selectedGallery = selectedGallery
     }
@@ -45,6 +54,7 @@ struct MoreTabView: View {
                 synchronizeCompactPath(to: section)
             }
         }
+        .observeToolbarVerticalEdge($localToolbarVerticalEdge)
         .animation(.smooth(duration: 0.28), value: selectedSection)
     }
 
@@ -83,38 +93,121 @@ struct MoreTabView: View {
         if let section = selectedSection {
             if sectionSupportsGalleryDetail(section) {
                 GeometryReader { proxy in
-                    let contentWidth = min(max(proxy.size.width * 0.42, 390), 580)
-                    HStack(spacing: 0) {
-                    NavigationStack {
+                    let liveDivisionFrame: CGRect? = {
+                        #if os(iOS)
+                        if #available(iOS 27.1, *),
+                           let division = proxy.reservedRegions(kind: .division).first(where: {
+                               $0.isActive && $0.frame.width > 0 && $0.frame.height > 0
+                           }) {
+                            return division.frame
+                        }
+                        #endif
+                        return nil
+                    }()
+                    let _ = observedSplitDivisionFrame
+                    let activeDivisionFrame = liveDivisionFrame
+                    let isHorizontalFold = activeDivisionFrame.map { $0.width > $0.height } ?? false
+                    let placesFeedOnTrailing = !isHorizontalFold
+                        && effectiveToolbarVerticalEdge == .trailing
+                        && proxy.size.width >= proxy.size.height
+                    let feedPane = NavigationStack {
                         morePageContent(section, gallerySelection: splitGallerySelection)
+                            .resetInnerEdgeSafeArea(isHorizontalFold ? [] : (placesFeedOnTrailing ? .leading : .trailing))
                             .navigationTitle(section.localizedTitle)
                             .toolbar { splitSectionToolbar(current: section) }
                     }
-                    .frame(width: contentWidth)
                     .background { Rectangle().fill(.background) }
-
-                    Divider()
-
-                    NavigationStack {
-                        if let gallery = selectedGallery {
-                            GalleryDetailView(gallery: gallery)
-                                .id(gallery.gid)
-                                .environment(
-                                    \.galleryDetailBackAction,
-                                    GalleryDetailBackAction { selectedGallery = nil }
+                    let detailPane = NavigationStack {
+                        Group {
+                            if let gallery = selectedGallery {
+                                GalleryDetailView(gallery: gallery)
+                                    .id(gallery.gid)
+                                    .environment(
+                                        \.galleryDetailBackAction,
+                                        GalleryDetailBackAction { selectedGallery = nil }
+                                    )
+                                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                            } else {
+                                ContentUnavailableView(
+                                    section.localizedTitle,
+                                    systemImage: section.icon,
+                                    description: Text(placesFeedOnTrailing ? "从右侧信息流选择一个画廊" : "从左侧信息流选择一个画廊")
                                 )
-                                .transition(.opacity.combined(with: .scale(scale: 0.985)))
-                        } else {
-                            ContentUnavailableView(
-                                section.localizedTitle,
-                                systemImage: section.icon,
-                                description: Text("从左侧信息流选择一个画廊")
-                            )
+                            }
                         }
+                        .resetInnerEdgeSafeArea(isHorizontalFold ? [] : (placesFeedOnTrailing ? .trailing : .leading))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .animation(.smooth(duration: 0.24), value: selectedGallery?.gid)
+
+                    Group {
+                        if isHorizontalFold, let division = activeDivisionFrame {
+                            let dividerHeight = max(1, division.height)
+                            VStack(spacing: 0) {
+                                feedPane
+                                    .ignoresSafeArea(.container, edges: .bottom)
+                                    .frame(height: max(220, division.minY))
+                                ZStack {
+                                    Color.clear.frame(height: dividerHeight)
+                                    Divider()
+                                }
+                                .frame(height: dividerHeight)
+                                detailPane
+                                    .ignoresSafeArea(.container, edges: .top)
+                            }
+                        } else {
+
+                            let contentWidth: CGFloat = {
+                                if let division = activeDivisionFrame, division.height > division.width {
+                                    return placesFeedOnTrailing
+                                        ? max(280, proxy.size.width - division.maxX)
+                                        : max(280, division.minX)
+                                }
+                                return min(max(proxy.size.width * 0.42, 360), 500)
+                            }()
+                            let dividerWidth = max(1, activeDivisionFrame?.width ?? 1)
+                            HStack(spacing: 0) {
+                                if placesFeedOnTrailing {
+                                    detailPane
+                                        .ignoresSafeArea(.container, edges: .trailing)
+                                    ZStack {
+                                        Color.clear.frame(width: dividerWidth)
+                                        Divider()
+                                    }
+                                    .frame(width: dividerWidth)
+                                    feedPane
+                                        .ignoresSafeArea(.container, edges: .leading)
+                                        .frame(width: contentWidth)
+                                } else {
+                                    feedPane
+                                        .ignoresSafeArea(.container, edges: .trailing)
+                                        .frame(width: contentWidth)
+                                    ZStack {
+                                        Color.clear.frame(width: dividerWidth)
+                                        Divider()
+                                    }
+                                    .frame(width: dividerWidth)
+                                    detailPane
+                                        .ignoresSafeArea(.container, edges: .leading)
+                                }
+                            }
+                        }
                     }
+                    #if os(iOS)
+                    .onGeometryChange(for: CGRect?.self) { geo in
+                        if #available(iOS 27.1, *),
+                           let division = geo.reservedRegions(kind: .division).first(where: {
+                               $0.isActive && $0.frame.width > 0 && $0.frame.height > 0
+                           }) {
+                            return division.frame
+                        }
+                        return nil
+                    } action: { newFrame in
+                        if observedSplitDivisionFrame != newFrame {
+                            observedSplitDivisionFrame = newFrame
+                        }
+                    }
+                    #endif
                 }
                 .toolbar(removing: .sidebarToggle)
                 .transition(.opacity)

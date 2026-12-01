@@ -70,7 +70,7 @@ struct ContinueReadingCard: View {
                     record = searched.first(where: { $0.gid == gid })
                 }
             } catch {
-                print("[ContinueReadingCard] Failed to load history: \(error)")
+                debugLog("[ContinueReadingCard] Failed to load history: \(error)")
             }
 
             let key = "reading_progress_\(gid)"

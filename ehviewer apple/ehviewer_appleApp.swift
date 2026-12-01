@@ -14,6 +14,7 @@ import EhSettings
 import EhDatabase
 import EhAPI
 import EhCookie
+import EhParser
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -29,6 +30,9 @@ struct EhViewerApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     #endif
     @State private var settings = AppSettings.shared
+    #if os(macOS)
+    @AppStorage("showsMainWindowToolbar") private var showsMainWindowToolbar = false
+    #endif
 
     init() {
         // Keep App.init free of disk-backed cache work. RootView prepares the
@@ -39,18 +43,25 @@ struct EhViewerApp: App {
         WindowGroup(id: "main") {
             RootView()
                 .modifier(AppAccentTintModifier(accent: settings.accentColor))
-                .modifier(MainWindowFrameAutosaveModifier())
+                #if os(macOS)
+                .frame(minWidth: 560, minHeight: 500)
+                #endif
         }
         .environment(\.locale, settings.appLanguage.locale)
         #if os(macOS)
-        // A real relaunch starts with one clean main window. Restoring every
-        // previous window eagerly rebuilt multiple feeds before the first
-        // interactive frame.
-        .restorationBehavior(.disabled)
+        // Let SwiftUI restore each window's frame and scene identity. A shared
+        // AppKit autosave name races scene placement and conflates windows.
+        .restorationBehavior(.automatic)
         .defaultSize(width: 1100, height: 750)
+        .windowResizability(.contentMinSize)
         #endif
         .commands {
             SidebarCommands()
+            #if os(macOS)
+            CommandGroup(after: .toolbar) {
+                Toggle("显示窗口工具栏背景", isOn: $showsMainWindowToolbar)
+            }
+            #endif
             BrowserCommands()
             GalleryCommands()
             #if os(macOS)
@@ -62,18 +73,21 @@ struct EhViewerApp: App {
 
         #if os(macOS)
         WindowGroup("阅读器", for: ReaderWindowRoute.self) { $route in
-            if let route {
-                ImageReaderView(
-                    gid: route.gid,
-                    token: route.token,
-                    pages: route.pages,
-                    previewSet: route.previewSet,
-                    initialPage: route.initialPage
-                )
-                .modifier(AppAccentTintModifier(accent: settings.accentColor))
-            } else {
-                ContentUnavailableView("无法打开阅读器", systemImage: "book.closed")
+            Group {
+                if let route {
+                    ImageReaderView(
+                        gid: route.gid,
+                        token: route.token,
+                        pages: route.pages,
+                        previewSet: route.previewSet,
+                        initialPage: route.initialPage
+                    )
+                    .modifier(AppAccentTintModifier(accent: settings.accentColor))
+                } else {
+                    ContentUnavailableView("无法打开阅读器", systemImage: "book.closed")
+                }
             }
+            .frame(minWidth: 520, minHeight: 420)
         }
         .environment(\.locale, settings.appLanguage.locale)
         .defaultSize(width: 1200, height: 820)
@@ -260,13 +274,15 @@ final class ApplicationBootstrap {
 
     private var hasStarted = false
     private var hasScheduledMaintenance = false
+    private var interactionWarmupTask: Task<Void, Never>?
     private var deferredServicesTask: Task<Void, Never>?
     private let requestServicesTask = Task.detached(priority: .utility) {
         // Constructing a disk URLCache may read its index. Doing this in
         // EhViewerApp.init caused cold-launch stalls as that index grew.
+        let thumbnailBudget = AppSettings.shared.thumbnailCacheSize * 1024 * 1024 * 2 / 3
         URLCache.shared = URLCache(
             memoryCapacity: 20 * 1024 * 1024,
-            diskCapacity: 320 * 1024 * 1024,
+            diskCapacity: thumbnailBudget,
             directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
                 .appendingPathComponent("url_cache")
         )
@@ -284,7 +300,19 @@ final class ApplicationBootstrap {
         guard !hasStarted else { return }
         hasStarted = true
 
+        interactionWarmupTask = Task { @MainActor in
+            // Prepare feedback after the first frame. Context-menu and share
+            // presentation now remain entirely in the system's native path.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            guard !GalleryPreviewDiagnostics.skipInteractionWarmup else { return }
+            let interval = PerformanceDiagnostics.begin("InteractionWarmup")
+            Haptics.prepareForInteraction()
+            interval.end()
+        }
+
         Task.detached(priority: .background) {
+            GalleryDetailParser.prepare()
             try? await Task.sleep(for: .seconds(2))
             do {
                 try await EhTagDatabase.shared.updateDatabase(forceUpdate: false)
@@ -300,7 +328,6 @@ final class ApplicationBootstrap {
             try? await Task.sleep(for: .milliseconds(1_500))
             guard !Task.isCancelled else { return }
 
-            Haptics.prepareForInteraction()
             UNUserNotificationCenter.current().delegate = DownloadNotificationService.shared
             await Task.yield()
 
@@ -333,40 +360,6 @@ final class ApplicationBootstrap {
         }
     }
 }
-
-private struct MainWindowFrameAutosaveModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        #if os(macOS)
-        content.background(MainWindowFrameAutosaveView(name: "EhViewer.MainWindow"))
-        #else
-        content
-        #endif
-    }
-}
-
-#if os(macOS)
-/// Retain only the main window's frame while scene restoration stays disabled,
-/// so relaunch does not eagerly recreate old auxiliary windows and feeds.
-private struct MainWindowFrameAutosaveView: NSViewRepresentable {
-    let name: String
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async { configure(view.window) }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { configure(nsView.window) }
-    }
-
-    private func configure(_ window: NSWindow?) {
-        guard let window, window.frameAutosaveName != name else { return }
-        _ = window.setFrameUsingName(name)
-        window.setFrameAutosaveName(name)
-    }
-}
-#endif
 
 // MARK: - Navigation Notifications
 

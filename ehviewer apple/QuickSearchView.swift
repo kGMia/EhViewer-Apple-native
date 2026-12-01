@@ -8,6 +8,7 @@
 import SwiftUI
 import EhModels
 import EhDatabase
+import EhSettings
 
 enum SearchPanelKeyboardAction: Equatable {
     case previous
@@ -23,8 +24,13 @@ struct SearchPanelKeyboardCommand: Equatable {
 /// 统一搜索记录下拉面板：直接显示在搜索框下方，搜索历史在上、
 /// 已保存搜索在下。保留数据库格式与应用逻辑，但不再创建侧边抽屉。
 struct SearchRecordsPanelContent: View {
-    @State private var vm = QuickSearchViewModel()
+    @Bindable var vm: QuickSearchViewModel
     @State private var selectedKeyboardIndex: Int?
+    @State private var isPanelPressed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 42
+    @ScaledMetric(relativeTo: .caption) private var sectionHeight: CGFloat = 30
     @Binding var selectedSearch: QuickSearchRecord?
     let searchHistory: [String]
     let currentSearch: QuickSearchRecord
@@ -37,82 +43,104 @@ struct SearchRecordsPanelContent: View {
     let onDismiss: () -> Void
     let keyboardCommand: SearchPanelKeyboardCommand?
     var canSaveCurrentSearch = true
+    var maximumHeight: CGFloat = 320
 
     var body: some View {
-        VStack(spacing: 0) {
-            List {
-                if currentKeyword.isEmpty {
-                    Section {
-                        if searchHistory.isEmpty {
-                            emptyRow("暂无搜索历史")
-                        } else {
-                            ForEach(recentSearchHistory, id: \.self) { term in
-                                historyRow(term, item: .history(term))
-                            }
-                        }
-                    } header: {
-                        sectionHeader("搜索历史", systemImage: "clock")
-                    }
-
-                    Section {
-                        if vm.searches.isEmpty {
-                            emptyRow("暂无已保存搜索")
-                        } else {
-                            ForEach(vm.searches, id: \.id) { search in
-                                savedSearchRow(search, item: .saved(search))
-                            }
-                        }
-                    } header: {
-                        sectionHeader("已保存的搜索", systemImage: "bookmark")
-                    }
-                } else {
-                    if !matchingHistory.isEmpty {
-                        Section {
-                            ForEach(matchingHistory, id: \.self) { term in
-                                historyRow(term, item: .history(term))
-                            }
-                        } header: {
+        let items = keyboardItems
+        let selection = selectedKeyboardIndex.flatMap { items.indices.contains($0) ? items[$0] : nil }
+        return VStack(spacing: 0) {
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if currentKeyword.isEmpty {
                             sectionHeader("搜索历史", systemImage: "clock")
-                        }
-                    }
+                                .padding(.horizontal, 12)
+                                .padding(.top, 4)
+                                .padding(.bottom, 2)
 
-                    if !matchingSavedSearches.isEmpty {
-                        Section {
-                            ForEach(matchingSavedSearches, id: \.id) { search in
-                                savedSearchRow(search, item: .saved(search))
+                            if searchHistory.isEmpty {
+                                emptyRow("暂无搜索历史")
+                                    .padding(.horizontal, 12)
+                            } else {
+                                ForEach(recentSearchHistory, id: \.self) { term in
+                                    historyRow(term, item: .history(term), selection: selection)
+                                }
                             }
-                        } header: {
+
+                            Divider()
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+
                             sectionHeader("已保存的搜索", systemImage: "bookmark")
-                        }
-                    }
+                                .padding(.horizontal, 12)
+                                .padding(.top, 2)
+                                .padding(.bottom, 2)
 
-                    if !suggestions.isEmpty {
-                        Section {
-                            ForEach(Array(suggestions.enumerated()), id: \.offset) { _, suggestion in
-                                suggestionRow(
-                                    suggestion,
-                                    item: .suggestion(
-                                        chinese: suggestion.chinese,
-                                        english: suggestion.english
-                                    )
-                                )
+                            if vm.searches.isEmpty {
+                                emptyRow("暂无已保存搜索")
+                                    .padding(.horizontal, 12)
+                            } else {
+                                ForEach(vm.searches, id: \.id) { search in
+                                    savedSearchRow(search, item: .saved(search), selection: selection)
+                                }
                             }
-                        } header: {
-                            sectionHeader("候选搜索", systemImage: "sparkle.magnifyingglass")
+                        } else {
+                            if !matchingHistory.isEmpty {
+                                sectionHeader("搜索历史", systemImage: "clock")
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, 4)
+                                    .padding(.bottom, 2)
+                                ForEach(matchingHistory, id: \.self) { term in
+                                    historyRow(term, item: .history(term), selection: selection)
+                                }
+                            }
+
+                            if !matchingSavedSearches.isEmpty {
+                                sectionHeader("已保存的搜索", systemImage: "bookmark")
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, 6)
+                                    .padding(.bottom, 2)
+                                ForEach(matchingSavedSearches, id: \.id) { search in
+                                    savedSearchRow(search, item: .saved(search), selection: selection)
+                                }
+                            }
+
+                            if !suggestions.isEmpty {
+                                sectionHeader("候选搜索", systemImage: "sparkle.magnifyingglass")
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, 6)
+                                    .padding(.bottom, 2)
+                                ForEach(Array(suggestions.enumerated()), id: \.offset) { _, suggestion in
+                                    suggestionRow(
+                                        suggestion,
+                                        item: .suggestion(
+                                            chinese: suggestion.chinese,
+                                            english: suggestion.english
+                                        ), selection: selection
+                                    )
+                                }
+                            } else if !hasMatchingRecord {
+                                emptyRow("暂无候选搜索")
+                                    .padding(.horizontal, 12)
+                            }
                         }
-                    } else if !hasMatchingRecord {
-                        emptyRow("暂无候选搜索")
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 8)
+                }
+                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: panelHeight)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: panelHeight)
+                .onChange(of: selectedKeyboardIndex) { _, index in
+                    guard let index, keyboardItems.indices.contains(index) else { return }
+                    scroll.scrollTo(keyboardItems[index].scrollID, anchor: .center)
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .scrollBounceBehavior(.always)
-            .contentMargins(.vertical, 6, for: .scrollContent)
-            .frame(maxHeight: 320)
 
             if canSaveCurrentSearch && !currentKeyword.isEmpty && !isCurrentSearchSaved {
                 Divider()
+                    .padding(.horizontal, 12)
 
                 Button(action: saveCurrentSearch) {
                     Label("保存当前搜索", systemImage: "plus")
@@ -120,20 +148,69 @@ struct SearchRecordsPanelContent: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.horizontal, 14)
+                .disabled(vm.isMutating)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 11)
-                .background(isKeyboardSelected(.save) ? Color.accentColor.opacity(0.13) : Color.clear)
+                .background((selection == .save) ? Color.accentColor.opacity(0.13) : Color.clear)
                 .onHover { hovering in
                     if hovering { selectKeyboardItem(.save) }
                 }
             }
         }
         .frame(maxWidth: .infinity)
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
-        .padding(.horizontal, 10)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background {
+            if reduceTransparency {
+                #if os(macOS)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(nsColor: .windowBackgroundColor))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                #else
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(.secondarySystemBackground))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+                #endif
+            } else {
+                Color.clear
+                    .glassEffect(.regular, in: .rect(cornerRadius: 18, style: .continuous))
+            }
+        }
+        .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+        .scaleEffect(
+            x: isPanelPressed && !reduceMotion ? 0.992 : 1,
+            y: isPanelPressed && !reduceMotion ? 0.968 : 1,
+            anchor: .top
+        )
+        .offset(y: isPanelPressed && !reduceMotion ? 1.5 : 0)
+        .animation(reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.42), value: isPanelPressed)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    // 仅静止点按触发顶部锚定弹性反馈；开始滑动后立即复位，避免滚动时影响 Liquid Glass 渲染。
+                    let distance = hypot(value.translation.width, value.translation.height)
+                    if distance > 6 {
+                        if isPanelPressed { isPanelPressed = false }
+                    } else if !isPanelPressed {
+                        isPanelPressed = true
+                    }
+                }
+                .onEnded { _ in
+                    isPanelPressed = false
+                }
+        )
         .padding(.top, 4)
         .accessibilityIdentifier("quickSearch.panel")
-        .task { vm.loadSearches() }
+        .task {
+            if vm.searches.isEmpty {
+                await vm.loadSearches()
+            }
+        }
         .onChange(of: searchText) { _, _ in selectedKeyboardIndex = nil }
         .onChange(of: keyboardItems.count) { _, count in
             if let selectedKeyboardIndex, selectedKeyboardIndex >= count {
@@ -146,19 +223,36 @@ struct SearchRecordsPanelContent: View {
         }
     }
 
+    private var panelHeight: CGFloat {
+        let rows: Int
+        let sections: Int
+        if currentKeyword.isEmpty {
+            rows = max(1, recentSearchHistory.count) + max(1, vm.searches.count)
+            sections = 2
+        } else {
+            rows = max(1, matchingHistory.count + matchingSavedSearches.count + suggestions.count)
+            sections = (matchingHistory.isEmpty ? 0 : 1) + (matchingSavedSearches.isEmpty ? 0 : 1)
+                + (suggestions.isEmpty ? 0 : 1)
+        }
+        let footerHeight: CGFloat = canSaveCurrentSearch && !currentKeyword.isEmpty && !isCurrentSearchSaved ? rowHeight + 1 : 0
+        let available = max(rowHeight, maximumHeight - footerHeight - 4)
+        return min(available, CGFloat(rows) * rowHeight + CGFloat(sections) * sectionHeight + 12)
+    }
+
     private func sectionHeader(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
+        Text(AppLocalization.localized(title))
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
             .textCase(nil)
     }
 
     private func emptyRow(_ title: String) -> some View {
-        Text(title)
+        Text(AppLocalization.localized(title))
             .font(.callout)
             .foregroundStyle(.tertiary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 6)
+            .listRowBackground(Color.clear)
     }
 
     private var currentKeyword: String {
@@ -170,13 +264,13 @@ struct SearchRecordsPanelContent: View {
     }
 
     private var matchingHistory: [String] {
-        recentSearchHistory.filter { normalized($0) == normalized(currentKeyword) }
+        Array(searchHistory.filter { SearchRecordMatching.matches($0, query: currentKeyword) }.prefix(8))
     }
 
     private var matchingSavedSearches: [QuickSearchRecord] {
         vm.searches.filter { search in
-            normalized(search.keyword ?? "") == normalized(currentKeyword)
-                || normalized(search.name ?? "") == normalized(currentKeyword)
+            SearchRecordMatching.matches(search.keyword ?? "", query: currentKeyword)
+                || SearchRecordMatching.matches(search.name ?? "", query: currentKeyword)
         }
     }
 
@@ -188,14 +282,18 @@ struct SearchRecordsPanelContent: View {
         vm.searches.contains { vm.isEquivalent($0, to: currentSearch) }
     }
 
-    private func historyRow(_ term: String, item: KeyboardItem) -> some View {
+    private func historyRow(_ term: String, item: KeyboardItem, selection: KeyboardItem?) -> some View {
         HStack(spacing: 8) {
             Button {
                 onSelectHistory(term)
                 onDismiss()
             } label: {
-                Label(term, systemImage: "clock")
-                    .lineLimit(2)
+                Label {
+                    Text(term).foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "clock").foregroundStyle(.secondary)
+                }
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
             }
@@ -205,12 +303,15 @@ struct SearchRecordsPanelContent: View {
                 onDeleteHistory(term)
             }
         }
-        .padding(.leading, 14)
+        .padding(.leading, SearchSurfaceStyle.inset)
         .padding(.trailing, 9)
-        .padding(.vertical, 5)
+        .padding(.vertical, 2)
         .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .listRowSeparatorTint(.primary.opacity(0.08))
+        .id(item.scrollID)
         .background(
-            isKeyboardSelected(item) ? Color.accentColor.opacity(0.13) : Color.clear,
+            (selection == item) ? Color.accentColor.opacity(0.13) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .onHover { hovering in
@@ -218,7 +319,7 @@ struct SearchRecordsPanelContent: View {
         }
     }
 
-    private func savedSearchRow(_ search: QuickSearchRecord, item: KeyboardItem) -> some View {
+    private func savedSearchRow(_ search: QuickSearchRecord, item: KeyboardItem, selection: KeyboardItem?) -> some View {
         HStack(spacing: 8) {
             Button {
                 selectedSearch = search
@@ -247,15 +348,18 @@ struct SearchRecordsPanelContent: View {
             .buttonStyle(.plain)
 
             deleteButton(help: "删除已保存搜索") {
-                vm.delete(searches: [search])
+                Task { await vm.delete(searches: [search]) }
             }
         }
-        .padding(.leading, 14)
+        .padding(.leading, SearchSurfaceStyle.inset)
         .padding(.trailing, 9)
-        .padding(.vertical, 5)
+        .padding(.vertical, 2)
         .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .listRowSeparatorTint(.primary.opacity(0.08))
+        .id(item.scrollID)
         .background(
-            isKeyboardSelected(item) ? Color.accentColor.opacity(0.13) : Color.clear,
+            (selection == item) ? Color.accentColor.opacity(0.13) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .onHover { hovering in
@@ -265,7 +369,7 @@ struct SearchRecordsPanelContent: View {
 
     private func suggestionRow(
         _ suggestion: (chinese: String, english: String),
-        item: KeyboardItem
+        item: KeyboardItem, selection: KeyboardItem?
     ) -> some View {
         Button {
             onSelectSuggestion(suggestion.english)
@@ -288,11 +392,14 @@ struct SearchRecordsPanelContent: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 5)
+        .padding(.horizontal, SearchSurfaceStyle.inset)
+        .padding(.vertical, 2)
         .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .listRowSeparatorTint(.primary.opacity(0.08))
+        .id(item.scrollID)
         .background(
-            isKeyboardSelected(item) ? Color.accentColor.opacity(0.13) : Color.clear,
+            (selection == item) ? Color.accentColor.opacity(0.13) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .onHover { hovering in
@@ -304,21 +411,28 @@ struct SearchRecordsPanelContent: View {
         Button(role: .destructive, action: action) {
             Image(systemName: "xmark")
                 .font(.caption.weight(.semibold))
-                .frame(width: 26, height: 26)
+                .foregroundStyle(.secondary)
+                .frame(width: 40, height: 40)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .help(help)
         .accessibilityLabel(help)
+        .disabled(vm.isMutating)
     }
 
     private func saveCurrentSearch() {
         guard canSaveCurrentSearch, !currentKeyword.isEmpty, !isCurrentSearchSaved else { return }
-        vm.addSearch(currentSearch)
+        Task { await vm.addSearch(currentSearch) }
     }
 
-    private func normalized(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private func handleLegacyMove(from source: IndexSet, to destination: Int) {
+        let movingIDs = source.compactMap { index in
+            vm.searches.indices.contains(index) ? vm.searches[index].id : nil
+        }
+        guard !movingIDs.isEmpty else { return }
+        let beforeID = destination < vm.searches.count ? vm.searches[destination].id : nil
+        Task { await vm.reorder(moving: movingIDs, before: beforeID) }
     }
 
     private enum KeyboardItem: Equatable {
@@ -326,6 +440,15 @@ struct SearchRecordsPanelContent: View {
         case saved(QuickSearchRecord)
         case suggestion(chinese: String, english: String)
         case save
+
+        var scrollID: String {
+            switch self {
+            case .history(let term): "history:\(term)"
+            case .saved(let search): "saved:\(search.id ?? 0)"
+            case .suggestion(_, let english): "suggestion:\(english)"
+            case .save: "save"
+            }
+        }
     }
 
     private var keyboardItems: [KeyboardItem] {
@@ -342,13 +465,6 @@ struct SearchRecordsPanelContent: View {
             if canSaveCurrentSearch && !isCurrentSearchSaved { items.append(.save) }
         }
         return items
-    }
-
-    private func isKeyboardSelected(_ item: KeyboardItem) -> Bool {
-        guard let selectedKeyboardIndex,
-              keyboardItems.indices.contains(selectedKeyboardIndex)
-        else { return false }
-        return keyboardItems[selectedKeyboardIndex] == item
     }
 
     private func selectKeyboardItem(_ item: KeyboardItem) {
@@ -398,58 +514,128 @@ struct SearchRecordsPanelContent: View {
 
 // MARK: - ViewModel
 
-@Observable
-class QuickSearchViewModel {
-    var searches: [QuickSearchRecord] = []
+/// Disk operations run on this serial actor, never while laying out a panel.
+actor QuickSearchStore {
+    static let shared = QuickSearchStore()
+    private let database: EhDatabase?
 
-    func loadSearches() {
-        do {
-            searches = try EhDatabase.shared.getAllQuickSearches()
-        } catch {
-            debugLog("Failed to load quick searches: \(error)")
-        }
+    init(database: EhDatabase? = nil) { self.database = database }
+
+    func load() throws -> [QuickSearchRecord] {
+        try (database ?? .shared).getAllQuickSearches()
     }
 
-    func addSearch(_ record: QuickSearchRecord) {
-        guard !searches.contains(where: { isEquivalent($0, to: record) }) else { return }
-        do {
-            try EhDatabase.shared.insertQuickSearch(record)
-            loadSearches()
-        } catch {
-            debugLog("Failed to add quick search: \(error)")
+    func add(_ record: QuickSearchRecord) throws -> [QuickSearchRecord] {
+        let database = database ?? .shared
+        if try !database.getAllQuickSearches().contains(where: { SearchRecordMatching.equivalent($0, record) }) {
+            try database.insertQuickSearch(record)
         }
+        return try database.getAllQuickSearches()
+    }
+
+    func reorder(moving ids: [Int64], before destination: Int64?) throws -> [QuickSearchRecord] {
+        let database = database ?? .shared
+        try database.reorderQuickSearches(moving: ids, before: destination)
+        return try database.getAllQuickSearches()
+    }
+
+    func delete(_ ids: Set<Int64>) throws -> [QuickSearchRecord] {
+        let database = database ?? .shared
+        for id in ids { try database.deleteQuickSearch(id: id) }
+        return try database.getAllQuickSearches()
+    }
+}
+
+enum SearchRecordMatching {
+    nonisolated static func matches(_ value: String, query: String) -> Bool {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !query.isEmpty && value.localizedStandardContains(query)
+    }
+
+    nonisolated static func equivalent(_ lhs: QuickSearchRecord, _ rhs: QuickSearchRecord) -> Bool {
+        lhs.mode == rhs.mode && lhs.category == rhs.category
+            && lhs.keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
+                == rhs.keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
+            && lhs.advanceSearch == rhs.advanceSearch && lhs.minRating == rhs.minRating
+            && lhs.pageFrom == rhs.pageFrom && lhs.pageTo == rhs.pageTo
+    }
+}
+
+@MainActor
+@Observable
+final class QuickSearchViewModel {
+    private(set) var searches: [QuickSearchRecord] = []
+    private(set) var isMutating = false
+    @ObservationIgnored private let store: QuickSearchStore
+    @ObservationIgnored private var generation = 0
+
+    init(store: QuickSearchStore = .shared) { self.store = store }
+
+    func loadSearches() async {
+        guard !isMutating else { return }
+        generation &+= 1
+        let request = generation
+        do {
+            let records = try await store.load()
+            guard request == generation, !Task.isCancelled else { return }
+            searches = records
+        } catch { debugLog("Failed to load quick searches: \(error)") }
+    }
+
+    func addSearch(_ record: QuickSearchRecord) async {
+        guard !isMutating else { return }
+        isMutating = true
+        generation &+= 1 // invalidate a panel load already in flight
+        defer { isMutating = false }
+        do { searches = try await store.add(record) }
+        catch { debugLog("Failed to add quick search: \(error)") }
+    }
+
+    func reorder(moving ids: [Int64], before destination: Int64?) async {
+        guard !isMutating else { return }
+        isMutating = true
+        generation &+= 1
+        defer { isMutating = false }
+        do { searches = try await store.reorder(moving: ids, before: destination) }
+        catch { ErrorHandler.shared.handle(error, context: "ReorderQuickSearch") }
     }
 
     func isEquivalent(_ lhs: QuickSearchRecord, to rhs: QuickSearchRecord) -> Bool {
-        lhs.mode == rhs.mode
-            && lhs.category == rhs.category
-            && lhs.keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
-                == rhs.keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
-            && lhs.advanceSearch == rhs.advanceSearch
-            && lhs.minRating == rhs.minRating
-            && lhs.pageFrom == rhs.pageFrom
-            && lhs.pageTo == rhs.pageTo
+        SearchRecordMatching.equivalent(lhs, rhs)
     }
 
-    func delete(at offsets: IndexSet) {
-        let records = offsets.compactMap { index in
-            searches.indices.contains(index) ? searches[index] : nil
+    func delete(searches records: [QuickSearchRecord]) async {
+        guard !isMutating else { return }
+        isMutating = true
+        generation &+= 1
+        defer { isMutating = false }
+        do { searches = try await store.delete(Set(records.compactMap(\.id))) }
+        catch {
+            // Reload after a possible partial failure, so the UI agrees with
+            // what was actually deleted. Never automatically retry a write.
+            debugLog("Failed to delete quick search: \(error)")
+            if let remaining = try? await store.load() { searches = remaining }
         }
-        delete(searches: records)
     }
+}
 
-    func delete(searches records: [QuickSearchRecord]) {
-        let ids = Set(records.compactMap(\.id))
-        for id in ids {
-            do {
-                try EhDatabase.shared.deleteQuickSearch(id: id)
-            } catch {
-                debugLog("Failed to delete quick search: \(error)")
+private extension View {
+    @ViewBuilder
+    func adaptiveQuickSearchReorderContainer(
+        isEnabled: Bool,
+        onReorder: @escaping @MainActor ([Int64], Int64?) -> Void
+    ) -> some View {
+        if #available(iOS 27.0, macOS 27.0, *) {
+            self.reorderContainer(for: QuickSearchRecord.self, isEnabled: isEnabled) { difference in
+                let before: Int64?
+                switch difference.destination.position {
+                case .before(let id): before = id
+                case .end: before = nil
+                }
+                onReorder(difference.sources.compactMap { $0 }, before)
             }
-        }
-        searches.removeAll { record in
-            guard let id = record.id else { return false }
-            return ids.contains(id)
+        } else {
+            self
         }
     }
 }
