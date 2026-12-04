@@ -168,11 +168,7 @@ struct RootView: View {
         .alert("检测到画廊链接", isPresented: $showClipboardAlert) {
             Button("打开") {
                 if let gallery = clipboardGallery {
-                    NotificationCenter.default.post(
-                        name: .openGalleryFromClipboard,
-                        object: nil,
-                        userInfo: ["gid": gallery.gid, "token": gallery.token]
-                    )
+                    openGallery(GalleryInfo(gid: gallery.gid, token: gallery.token))
                 }
             }
             Button("取消", role: .cancel) {}
@@ -332,6 +328,32 @@ struct RootView: View {
     /// Live Activity 与系统深链接的单一入口。先完成操作，再导航到下载页，
     /// 避免冷启动时页面已显示但队列状态还没刷新。
     private func handleDeepLink(_ url: URL) {
+        if url.isFileURL {
+            Task {
+                do {
+                    _ = try await OfflineGalleryImporter.importSingleItem(from: url)
+                    AppNavigationRequest.send(.downloads)
+                } catch {
+                    ErrorHandler.shared.handle(error, context: "OpenDocumentImport")
+                }
+            }
+            return
+        }
+
+        if let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http",
+           let host = url.host?.lowercased(),
+           host == "e-hentai.org" || host == "exhentai.org" {
+            let components = url.pathComponents.filter { $0 != "/" }
+            if components.count >= 3,
+               components[0].lowercased() == "g",
+               let gid = Int64(components[1]),
+               !components[2].isEmpty {
+                openGallery(GalleryInfo(gid: gid, token: components[2]))
+            }
+            return
+        }
+
         guard url.scheme?.lowercased() == "ehviewer" else { return }
 
         switch url.host?.lowercased() {

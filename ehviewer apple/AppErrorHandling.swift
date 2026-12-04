@@ -90,6 +90,14 @@ final class ErrorHandler {
 
     /// 当前待展示的错误 (触发 alert)
     var currentError: AppError?
+    private var unconsumedErrorID: UUID?
+
+    /// 原子认领待展示错误，避免多窗口同时弹出重复弹窗
+    func consumeErrorIfAvailable(_ id: UUID) -> Bool {
+        guard unconsumedErrorID == id else { return false }
+        unconsumedErrorID = nil
+        return true
+    }
 
     /// 处理错误: 记录日志 + 通知展示
     func handle(_ error: Error, context: String = "Unknown") {
@@ -106,6 +114,7 @@ final class ErrorHandler {
         )
 
         currentError = appError
+        unconsumedErrorID = appError.id
         // 通过 Notification 通知 GlobalErrorBoundary 展示错误
         // 避免 @Observable 观察链导致渲染循环
         NotificationCenter.default.post(name: .ehGlobalError, object: appError)
@@ -129,14 +138,32 @@ struct GlobalErrorBoundary: ViewModifier {
     // 直接在 body 内引用 ErrorHandler.shared
     @State private var showError = false
     @State private var capturedError: AppError?
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     func body(content: Content) -> some View {
         content
             .onReceive(NotificationCenter.default.publisher(for: .ehGlobalError)) { notification in
-                if let error = notification.object as? AppError {
+                guard let error = notification.object as? AppError else { return }
+                #if os(macOS)
+                if controlActiveState == .inactive {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(30))
+                        guard ErrorHandler.shared.consumeErrorIfAvailable(error.id) else { return }
+                        capturedError = error
+                        showError = true
+                    }
+                } else {
+                    guard ErrorHandler.shared.consumeErrorIfAvailable(error.id) else { return }
                     capturedError = error
                     showError = true
                 }
+                #else
+                guard ErrorHandler.shared.consumeErrorIfAvailable(error.id) else { return }
+                capturedError = error
+                showError = true
+                #endif
             }
             .alert(
                 capturedError?.title ?? "错误",

@@ -120,6 +120,7 @@ struct DownloadsView: View {
                     downloadList
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             VStack(spacing: 0) {
                 if isPushed {
@@ -843,17 +844,7 @@ struct DownloadTaskRow: View {
     var body: some View {
         HStack(spacing: 12) {
             // 封面
-            CachedAsyncImage(url: ThumbnailURLResolver.url(
-                for: task.gallery.thumb,
-                fixLegacy: AppSettings.shared.fixThumbUrl,
-                site: AppSettings.shared.gallerySite
-            )) { img in
-                img.resizable().aspectRatio(contentMode: .fill)
-            } placeholder: {
-                Color(.tertiarySystemFill)
-            }
-            .frame(width: 52, height: 72)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            coverThumbnail
 
             VStack(alignment: .leading, spacing: 6) {
                 // 标题
@@ -894,17 +885,24 @@ struct DownloadTaskRow: View {
             }
 
             if showsInlineControl, !isSelectMode, task.state != DownloadManager.stateFinish {
+                let controlSize: CGFloat = {
+                    #if os(iOS)
+                    44
+                    #else
+                    34
+                    #endif
+                }()
                 Button {
                     isActive ? onPause() : onResume()
                 } label: {
                     Image(systemName: isActive ? "pause.fill" : "play.fill")
                         .font(.callout.weight(.semibold))
-                        .frame(width: 34, height: 34)
+                        .frame(width: controlSize, height: controlSize)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(isActive ? .orange : .green)
-                .glassEffect(.regular.interactive(), in: .circle)
+                .adaptiveGlassSurface(in: Circle(), interactive: true)
                 .help(AppLocalization.localized(isActive ? "暂停" : "开始"))
                 .accessibilityLabel(AppLocalization.localized(isActive ? "暂停下载" : "开始下载"))
             }
@@ -989,6 +987,36 @@ struct DownloadTaskRow: View {
                     .tint(.green)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var coverThumbnail: some View {
+        let thumbnail = CachedAsyncImage(url: ThumbnailURLResolver.url(
+            for: task.gallery.thumb,
+            fixLegacy: AppSettings.shared.fixThumbUrl,
+            site: AppSettings.shared.gallerySite
+        )) { img in
+            img.resizable().aspectRatio(contentMode: .fill)
+        } placeholder: {
+            Color(.tertiarySystemFill)
+        }
+        .frame(width: 52, height: 72)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+
+        if !isSelectMode, task.state == DownloadManager.stateFinish {
+            thumbnail.draggable(
+                TransferableGalleryArchive(
+                    gid: task.gallery.gid,
+                    title: task.gallery.bestTitle,
+                    directory: DownloadManager.shared.galleryDirectory(
+                        gid: task.gallery.gid,
+                        title: task.gallery.bestTitle
+                    )
+                )
+            )
+        } else {
+            thumbnail
         }
     }
 

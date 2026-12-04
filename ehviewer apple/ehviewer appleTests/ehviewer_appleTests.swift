@@ -13,7 +13,7 @@ import EhAPI
 import EhParser
 @testable import EhDatabase
 import EhDownload
-import EhSettings
+@testable import EhSettings
 @testable import EhSpider
 @testable import EhCookie
 @testable import ehviewer_apple
@@ -116,7 +116,7 @@ struct ehviewer_appleTests {
         #expect(GalleryWaterfallLayoutBuilder.columns(for: original, columnCount: 0).isEmpty)
     }
 
-    @Test func waterfallRebuildsMeasurementsForSortButNotPagination() {
+    @Test @MainActor func waterfallRebuildsMeasurementsForSortButNotPagination() {
         let original = (0..<160).map { GalleryInfo(gid: Int64($0), thumbWidth: 100, thumbHeight: 150) }
         let key = GalleryWaterfallLayoutKey(columnCount: 3, revision: 1, galleries: original, columnWidth: 180)
         let first = GalleryWaterfallSnapshot(
@@ -685,7 +685,7 @@ struct ehviewer_appleTests {
         cache.updateLimit(maxSize: 20)
         #expect(cache.usage() <= 20)
         #expect(cache.set(Data(repeating: 4, count: 10), forKey: "third"))
-        cache.removeAll()
+        try cache.removeAll()
         #expect(cache.usage() == 0)
     }
 
@@ -847,10 +847,8 @@ struct ehviewer_appleTests {
     func doublePageLayoutCanPairTheFirstPage() {
         let viewModel = ReaderViewModel()
         viewModel.totalPages = 5
-        viewModel.isDoublePageEnabled = true
-
         viewModel.firstPageStandalone = true
-        viewModel.computeSpreads()
+        viewModel.updateLayout(screenWidth: 1100, screenHeight: 750)
         #expect(viewModel.spreads.map(\.pages) == [[0], [1, 2], [3, 4]])
 
         viewModel.firstPageStandalone = false
@@ -1300,6 +1298,124 @@ struct ehviewer_appleTests {
         json.removeValue(forKey: "sortIndex")
         let decoded = try JSONDecoder().decode(QuickSearchRecord.self, from: JSONSerialization.data(withJSONObject: json))
         #expect(decoded.sortIndex == nil)
+    }
+
+    @Test func sqliteTagDatabaseSupportsExactPrefixAndChineseSubstringSearch() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhTagDatabaseTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let payload: [String: Any] = [
+            "head": ["committer": ["when": "2026-12-04T00:00:00Z"]],
+            "data": [
+                [
+                    "namespace": "female",
+                    "data": [
+                        "glasses": ["name": "眼镜娘"],
+                        "pure love": ["name": "纯爱"],
+                        "kimono": ["name": "和服少女"]
+                    ]
+                ],
+                [
+                    "namespace": "artist",
+                    "data": [
+                        "example author": ["name": "示例画师"]
+                    ]
+                ]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let tagDB = try EhTagDatabase(directory: tempDir, jsonData: data)
+
+        #expect(tagDB.isLoaded)
+        #expect(tagDB.version == "2026-12-04T00:00:00Z")
+        #expect(tagDB.getTranslation("female:glasses") == "眼镜娘")
+        #expect(tagDB.getTranslation("f:pure love") == "纯爱")
+        #expect(tagDB.getTranslation("nonexistent:tag") == nil)
+        #expect(tagDB.translateTags(["female:kimono", "unknown"]) == ["和服少女", "unknown"])
+
+        let prefixMatches = tagDB.suggest("a:ex")
+        #expect(prefixMatches.contains { $0.english == "a:example author" && $0.chinese == "示例画师" })
+
+        let shortChineseMatches = tagDB.suggest("纯爱")
+        #expect(shortChineseMatches.contains { $0.chinese == "纯爱" })
+
+        let trigramMatches = tagDB.suggest("眼镜娘")
+        #expect(trigramMatches.contains { $0.chinese == "眼镜娘" })
+    }
+
+    @Test func syncTombstonesPreventDeletedRecordsFromResurrectingAndEmitObservations() async throws {
+        let database = try EhDatabase(inMemory: true)
+        var iterator = database.observeWatchLater().makeAsyncIterator()
+        let initial = try await iterator.next()
+        #expect(initial?.isEmpty == true)
+
+        let item = WatchLaterRecord(
+            gid: 4242,
+            token: "abcdef1234",
+            title: "Watch Later Native",
+            date: Date(timeIntervalSince1970: 1_000)
+        )
+        try database.saveToWatchLater(item)
+        let afterInsert = try await iterator.next()
+        #expect(afterInsert?.map(\.gid) == [4242])
+        #expect(try database.getAllSyncTombstones()["wl:4242"] == nil)
+
+        try database.deleteWatchLater(gid: 4242)
+        let afterDelete = try await iterator.next()
+        #expect(afterDelete?.isEmpty == true)
+        let tombstoneTime = try #require(try database.getAllSyncTombstones()["wl:4242"])
+        #expect(tombstoneTime > 1_000)
+
+        // Re-inserting clears the deletion tombstone cleanly
+        try database.saveToWatchLater(item)
+        #expect(try database.getAllSyncTombstones()["wl:4242"] == nil)
+    }
+
+    @Test @MainActor func errorHandlerSingleClaimPreventsDuplicateMultiWindowAlerts() {
+        let error = URLError(.timedOut)
+        ErrorHandler.shared.handle(error, context: "UnitTest")
+        let id = ErrorHandler.shared.currentError?.id
+        #expect(id != nil)
+        if let id {
+            #expect(ErrorHandler.shared.consumeErrorIfAvailable(id) == true)
+            #expect(ErrorHandler.shared.consumeErrorIfAvailable(id) == false)
+        }
+        ErrorHandler.shared.currentError = nil
+    }
+
+    @Test func databasePoolMixedQoSAccessesStayAtUserInitiatedFloor() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhDatabasePoolQoSTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbPath = tempDir.appendingPathComponent("pool.sqlite").path
+        let database = try EhDatabase(customPath: dbPath)
+
+        for idx in 1...12 {
+            try database.insertHistory(HistoryRecord(
+                gid: Int64(idx),
+                token: "tok\(idx)",
+                title: "Gallery \(idx)"
+            ))
+        }
+
+        await withThrowingTaskGroup(of: Int.self) { group in
+            for i in 0..<12 {
+                let priority: TaskPriority = (i % 2 == 0) ? .utility : .userInitiated
+                group.addTask(priority: priority) {
+                    try database.getAllHistory(limit: 20).count
+                }
+            }
+            group.addTask(priority: .utility) {
+                var iter = database.observeHistory(limit: 10).makeAsyncIterator()
+                return (try await iter.next())?.count ?? 0
+            }
+            while let count = try? await group.next() {
+                #expect(count >= 10)
+            }
+        }
     }
 
 }

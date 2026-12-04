@@ -3,13 +3,15 @@ import CoreSpotlight
 import UniformTypeIdentifiers
 import EhModels
 import EhDatabase
+import EhDownload
+import EhSpider
 
 /// Native discovery and continuity hooks shared by Spotlight and Handoff.
 enum SystemGalleryIntegration {
     static let activityType = "kgmia.ehviewer-apple.view-gallery"
     private static let spotlightDomain = "kgmia.ehviewer-apple.galleries"
 
-    static func deepLink(for gallery: GalleryInfo) -> URL? {
+    nonisolated static func deepLink(for gallery: GalleryInfo) -> URL? {
         var components = URLComponents()
         components.scheme = "ehviewer"
         components.host = "gallery"
@@ -75,10 +77,13 @@ enum SystemGalleryIntegration {
     }
 
     static func index(_ gallery: GalleryInfo) async {
+        let localCover = await Task.detached(priority: .utility) {
+            localCoverURL(for: gallery)
+        }.value
         let item = CSSearchableItem(
             uniqueIdentifier: "gallery-\(gallery.gid)",
             domainIdentifier: spotlightDomain,
-            attributeSet: attributes(for: gallery)
+            attributeSet: attributes(for: gallery, localCoverURL: localCover)
         )
         do {
             try await CSSearchableIndex.default().indexSearchableItems([item])
@@ -88,26 +93,65 @@ enum SystemGalleryIntegration {
     }
 
     static func indexRecentHistory(limit: Int = 100) async {
-        let records = await Task.detached(priority: .utility) {
-            (try? EhDatabase.shared.getAllHistory(limit: limit)) ?? []
+        let entries: [(gallery: GalleryInfo, localCoverURL: URL?)] = await Task.detached(priority: .utility) {
+            let downloads = (try? EhDatabase.shared.getAllDownloads()) ?? []
+            let localFavorites = (try? EhDatabase.shared.getAllLocalFavorites()) ?? []
+            let watchLater = (try? EhDatabase.shared.getAllWatchLater()) ?? []
+            let history = (try? EhDatabase.shared.getAllHistory(limit: limit)) ?? []
+
+            var seenGIDs = Set<Int64>()
+            var galleries: [GalleryInfo] = []
+
+            func appendUnique(_ gallery: GalleryInfo) {
+                guard seenGIDs.insert(gallery.gid).inserted else { return }
+                galleries.append(gallery)
+            }
+
+            for record in downloads { appendUnique(record.galleryInfo) }
+            for record in localFavorites { appendUnique(record.galleryInfo) }
+            for record in watchLater { appendUnique(record.galleryInfo) }
+            for record in history { appendUnique(record.galleryInfo) }
+
+            return galleries.map { gallery in
+                (gallery: gallery, localCoverURL: localCoverURL(for: gallery))
+            }
         }.value
-        guard !records.isEmpty else { return }
-        let items = records.map { record in
-            let gallery = record.galleryInfo
-            return CSSearchableItem(
-                uniqueIdentifier: "gallery-\(gallery.gid)",
+
+        guard !entries.isEmpty else { return }
+        let items = entries.map { entry in
+            CSSearchableItem(
+                uniqueIdentifier: "gallery-\(entry.gallery.gid)",
                 domainIdentifier: spotlightDomain,
-                attributeSet: attributes(for: gallery)
+                attributeSet: attributes(for: entry.gallery, localCoverURL: entry.localCoverURL)
             )
         }
         do {
             try await CSSearchableIndex.default().indexSearchableItems(items)
         } catch {
-            debugLog("[Spotlight] Failed to index reading history: \(error)")
+            debugLog("[Spotlight] Failed to index galleries: \(error)")
         }
     }
 
-    private static func attributes(for gallery: GalleryInfo) -> CSSearchableItemAttributeSet {
+    nonisolated private static func localCoverURL(for gallery: GalleryInfo) -> URL? {
+        if let thumb = gallery.thumb,
+           let thumbURL = URL(string: thumb),
+           thumbURL.isFileURL,
+           FileManager.default.fileExists(atPath: thumbURL.path) {
+            return thumbURL
+        }
+        let dir = DownloadManager.shared.galleryDirectory(gid: gallery.gid, title: gallery.bestTitle)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return nil
+        }
+        return SpiderDen.findImageFile(in: dir, index: 0)
+    }
+
+    nonisolated private static func attributes(
+        for gallery: GalleryInfo,
+        localCoverURL: URL? = nil
+    ) -> CSSearchableItemAttributeSet {
         let attributes = CSSearchableItemAttributeSet(contentType: .content)
         attributes.title = gallery.bestTitle
         attributes.displayName = gallery.bestTitle
@@ -117,7 +161,9 @@ enum SystemGalleryIntegration {
             .joined(separator: " · ")
         attributes.keywords = gallery.simpleTags
         attributes.contentURL = deepLink(for: gallery)
-        if let thumb = gallery.thumb.flatMap(URL.init(string:)) {
+        if let localCoverURL {
+            attributes.thumbnailURL = localCoverURL
+        } else if let thumb = gallery.thumb.flatMap(URL.init(string:)) {
             attributes.thumbnailURL = thumb
         }
         return attributes

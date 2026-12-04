@@ -26,9 +26,14 @@ struct ReaderSettingsSheet: View {
     @Binding var showBattery: Bool
     @Binding var showPageInterval: Bool
     @Binding var pageDisplayMode: ReaderPageDisplayMode
+    @Binding var adaptiveDoublePage: Bool
     @Binding var pageAnimationEnabled: Bool
     @Binding var backgroundMode: ReaderBackgroundMode
+    @Binding var filterPreset: ReaderFilterPreset
+    @Binding var filterIntensity: Double
+    @Binding var filterContrast: Double
     let showsPageLayoutSettings: Bool
+    let showsFloatingProgressOption: Bool
     #if os(macOS)
     @Binding var isFullScreen: Bool
     let onToggleFullscreen: () -> Void
@@ -43,6 +48,10 @@ struct ReaderSettingsSheet: View {
     @State private var draftFullscreen = false
     @State private var hasLoadedDrafts = false
     @Environment(\.dismiss) private var dismiss
+
+    private var hasCustomFilter: Bool {
+        filterPreset != .none || abs(filterContrast - 1.0) >= 0.01
+    }
 
     var body: some View {
         NavigationStack {
@@ -81,6 +90,46 @@ struct ReaderSettingsSheet: View {
                     }
                 }
 
+                Section("滤镜") {
+                    Picker("滤镜模式", selection: $filterPreset) {
+                        ForEach(ReaderFilterPreset.allCases, id: \.rawValue) { preset in
+                            Label(preset.label, systemImage: preset.icon).tag(preset)
+                        }
+                    }
+
+                    if filterPreset.supportsIntensity {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("滤镜强度")
+                                Spacer()
+                                Text("\(Int((filterIntensity * 100).rounded()))%")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Slider(value: $filterIntensity, in: 0.2...1.0, step: 0.05)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("画面对比度")
+                            Spacer()
+                            Text("\(Int((filterContrast * 100).rounded()))%")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(value: $filterContrast, in: 0.8...1.3, step: 0.05)
+                    }
+
+                    if hasCustomFilter {
+                        Button("恢复原图") {
+                            filterPreset = .none
+                            filterIntensity = 0.65
+                            filterContrast = 1.0
+                        }
+                    }
+                }
+
                 Section("起始位置") {
                     Picker("位置", selection: $startPosition) {
                         ForEach(StartPosition.allCases, id: \.rawValue) { pos in
@@ -93,7 +142,7 @@ struct ReaderSettingsSheet: View {
                 }
 
                 if showsPageLayoutSettings && readingDirection != .topToBottom {
-                    Section("页面布局") {
+                    Section {
                         Picker("显示方式", selection: $pageDisplayMode) {
                             ForEach(ReaderPageDisplayMode.allCases, id: \.rawValue) { mode in
                                 Text(mode.label).tag(mode)
@@ -101,11 +150,25 @@ struct ReaderSettingsSheet: View {
                         }
                         .pickerStyle(.segmented)
 
+                        if pageDisplayMode == .double {
+                            Picker("双页策略", selection: $adaptiveDoublePage) {
+                                Text("自适应").tag(true)
+                                Text("传统并排").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                        }
+
                         Toggle("翻页动画", isOn: $draftPageAnimation)
                             .onChange(of: draftPageAnimation) { _, value in
                                 guard hasLoadedDrafts else { return }
                                 pageAnimationEnabled = value
                             }
+                    } header: {
+                        Text("页面布局")
+                    } footer: {
+                        if pageDisplayMode == .double {
+                            Text("自适应：宽图在竖屏或窄于 2:3 窗口上下排列，横屏单页显示；传统并排：宽屏下始终左右并排。")
+                        }
                     }
                 }
 
@@ -131,18 +194,24 @@ struct ReaderSettingsSheet: View {
                             AppSettings.shared.showClock = value
                         }
                     #endif
-                    Toggle("显示进度", isOn: $draftShowProgress)
-                        .onChange(of: draftShowProgress) { _, value in
-                            guard hasLoadedDrafts else { return }
-                            showProgress = value
-                            AppSettings.shared.showProgress = value
-                        }
-                    Toggle("页面间距", isOn: $draftShowPageInterval)
-                        .onChange(of: draftShowPageInterval) { _, value in
-                            guard hasLoadedDrafts else { return }
-                            showPageInterval = value
-                            AppSettings.shared.showPageInterval = value
-                        }
+
+                    if showsFloatingProgressOption {
+                        Toggle("显示浮动页码", isOn: $draftShowProgress)
+                            .onChange(of: draftShowProgress) { _, value in
+                                guard hasLoadedDrafts else { return }
+                                showProgress = value
+                                AppSettings.shared.showProgress = value
+                            }
+                    }
+
+                    if readingDirection == .topToBottom {
+                        Toggle("纵向页面间距", isOn: $draftShowPageInterval)
+                            .onChange(of: draftShowPageInterval) { _, value in
+                                guard hasLoadedDrafts else { return }
+                                showPageInterval = value
+                                AppSettings.shared.showPageInterval = value
+                            }
+                    }
                 }
 
                 Section("行为") {
@@ -160,10 +229,6 @@ struct ReaderSettingsSheet: View {
                             AppSettings.shared.keepScreenOn = value
                             UIApplication.shared.isIdleTimerDisabled = value
                         }
-                    Toggle("全屏模式", isOn: Binding(
-                        get: { AppSettings.shared.readingFullscreen },
-                        set: { AppSettings.shared.readingFullscreen = $0 }
-                    ))
                     #endif
 
                     #if os(iOS)

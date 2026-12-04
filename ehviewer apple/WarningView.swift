@@ -65,7 +65,7 @@ struct WarningView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                 }
-                .buttonStyle(.borderedProminent)
+                .adaptiveGlassButton(prominent: true)
                 .tint(.blue)
                 
                 Button(action: onReject) {
@@ -74,7 +74,7 @@ struct WarningView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                 }
-                .buttonStyle(.bordered)
+                .adaptiveGlassButton()
                 .tint(.secondary)
             }
             .padding(.horizontal, 32)

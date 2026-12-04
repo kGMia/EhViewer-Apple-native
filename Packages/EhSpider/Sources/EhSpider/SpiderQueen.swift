@@ -29,6 +29,8 @@ public actor SpiderQueen {
     private var pageStates: [Int]       // 每页的加载状态
     private var imageUrls: [String?]    // 每页的图片 URL
     private var showKey: String?        // showpage API 的 showKey
+    private var skipHathKeys: [Int: String] = [:] // 每页的 nl 换源 key
+    private var inFlightDetailPages: [Int: Task<Void, Error>] = [:] // 合并并发 pToken 拉取
     private var activeTasks: [Int: Task<Void, Never>] = [:]
 
     /// 并发下载数 — 从 AppSettings 读取用户设置 (对齐 Android SpiderQueen.mWorkerPool 大小)
@@ -45,7 +47,7 @@ public actor SpiderQueen {
         config.timeoutIntervalForResource = timeout * 4
         // 一个长寿命会话复用 HTTP/2/TLS 连接；每台主机的连接上限
         // 与全局图片限流器一致，避免 URLSession 内再排一层无界队列。
-        config.httpMaximumConnectionsPerHost = 5
+        config.httpMaximumConnectionsPerHost = 8
         config.waitsForConnectivity = true
         // 原图会立即落盘到 SpiderDen，不再存一份 URLCache 副本，
         // 可显著降低连续下载时的磁盘写入与缓存污染。
@@ -142,14 +144,16 @@ public actor SpiderQueen {
 
             if attempt > 0 {
                 showKey = nil
-                let userDelay = max(500, AppSettings.shared.downloadDelay)
-                let delay = UInt64(userDelay) * UInt64(pow(2.0, Double(attempt - 1))) * 1_000_000
+                let userDelay = max(450, AppSettings.shared.downloadDelay)
+                let jitterMs = UInt64.random(in: 0...250)
+                let delay = (UInt64(userDelay) * UInt64(pow(2.0, Double(min(attempt - 1, 3)))) + jitterMs) * 1_000_000
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled else { break }
             }
 
             let passPages = pendingPages
             let concurrency = max(1, maxConcurrent)
+            let useReloadKey = attempt > 0
             let summary = await withTaskGroup(of: PageAttemptOutcome.self, returning: PassSummary.self) { group in
                 var inFlight = 0
                 var cursor = 0
@@ -175,7 +179,7 @@ public actor SpiderQueen {
                         pageStates[pageIndex] = Self.stateLoading
                         group.addTask { [weak self] in
                             guard let self else { return .cancelled }
-                            return await self.loadPageOnce(index: pageIndex)
+                            return await self.loadPageOnce(index: pageIndex, preferReloadKey: useReloadKey)
                         }
                         inFlight += 1
                         cursor += 1
@@ -273,7 +277,7 @@ public actor SpiderQueen {
     }
 
     /// 执行单次页面加载尝试（不原地退避等待），便于批量下载调度在首轮优先完成所有可达页面。
-    private func loadPageOnce(index: Int) async -> PageAttemptOutcome {
+    private func loadPageOnce(index: Int, preferReloadKey: Bool = false) async -> PageAttemptOutcome {
         do {
             try Task.checkCancellation()
             // 0. 检查是否已在缓存/下载目录中 (快速路径：续传不重复下载)
@@ -287,15 +291,21 @@ public actor SpiderQueen {
                 return .finished
             }
 
-            // 1. 获取 pToken
+            // 1. 获取 pToken（并发合并同分页请求）
             let pToken = try await getPToken(for: index)
 
-            // 2. 获取图片 URL
+            // 2. 获取图片 URL（重试轮次携带 nl 换源切换健康 H@H 节点）
             let imageUrl: String
             let originImageUrl: String?
-            if showKey == nil {
-                let result = try await fetchPageHtml(gid: galleryInfo.gid, index: index, pToken: pToken)
-                showKey = result.showKey
+            let nlKey = preferReloadKey ? skipHathKeys[index] : nil
+            if showKey == nil || (nlKey != nil && !nlKey!.isEmpty) {
+                let result = try await fetchPageHtml(gid: galleryInfo.gid, index: index, pToken: pToken, reloadKey: nlKey)
+                if let newShowKey = result.showKey, !newShowKey.isEmpty {
+                    showKey = newShowKey
+                }
+                if let newNL = result.skipHathKey, !newNL.isEmpty {
+                    skipHathKeys[index] = newNL
+                }
                 imageUrl = result.imageUrl
                 originImageUrl = result.originImageUrl
             } else {
@@ -306,8 +316,11 @@ public actor SpiderQueen {
                     pToken: pToken,
                     showKey: currentShowKey
                 )
-                if let newShowKey = result.showKey {
+                if let newShowKey = result.showKey, !newShowKey.isEmpty {
                     showKey = newShowKey
+                }
+                if let newNL = result.skipHathKey, !newNL.isEmpty {
+                    skipHathKeys[index] = newNL
                 }
                 imageUrl = result.imageUrl
                 originImageUrl = result.originImageUrl
@@ -363,15 +376,16 @@ public actor SpiderQueen {
         var lastError: Error?
 
         for attempt in 0..<maxRetries {
-            switch await loadPageOnce(index: index) {
+            switch await loadPageOnce(index: index, preferReloadKey: attempt > 0) {
             case .finished, .cancelled, .stopAll:
                 return
             case .failed(_, let error):
                 lastError = error
                 if attempt > 0 { showKey = nil }
                 if attempt < maxRetries - 1 {
-                    let userDelay = max(500, AppSettings.shared.downloadDelay)
-                    let delay = UInt64(userDelay) * UInt64(pow(2.0, Double(attempt))) * 1_000_000
+                    let userDelay = max(450, AppSettings.shared.downloadDelay)
+                    let jitterMs = UInt64.random(in: 0...250)
+                    let delay = (UInt64(userDelay) * UInt64(pow(2.0, Double(min(attempt, 3)))) + jitterMs) * 1_000_000
                     try? await Task.sleep(nanoseconds: delay)
                 }
             }
@@ -451,57 +465,70 @@ public actor SpiderQueen {
 
     // MARK: - pToken 管理
 
-    /// 获取指定页面的 pToken (对齐 Android SpiderQueen.getPTokenFromInternet)
+    /// 获取指定页面的 pToken（合并同 20 页详情分页的并发请求，避免多线程重复拉取）
     private func getPToken(for index: Int) async throws -> String {
-        // 优先从 SpiderInfo 缓存获取
         if let token = spiderInfo.pTokenMap[index] {
             return token
         }
 
-        // 从网络获取: 请求画廊详情页对应的分页来获取 pToken
-        // 每页详情页显示 20 个预览缩略图，pToken 包含在预览链接中
         let detailPage = index / 20
-        let site = AppSettings.shared.gallerySite
-        let siteUrl = EhURL.host(for: site)
-        let urlStr = "\(siteUrl)g/\(galleryInfo.gid)/\(galleryInfo.token)/\(detailPage > 0 ? "?p=\(detailPage)" : "")"
-        guard let url = URL(string: urlStr) else {
-            throw SpiderError.invalidUrl
+        if let existingTask = inFlightDetailPages[detailPage] {
+            try await existingTask.value
+            if let token = spiderInfo.pTokenMap[index] {
+                return token
+            }
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
-        request.setValue(EhURL.referer(for: site), forHTTPHeaderField: "Referer")
-        request.timeoutInterval = TimeInterval(AppSettings.shared.downloadTimeout)
+        let task = Task<Void, Error> {
+            let site = AppSettings.shared.gallerySite
+            let siteUrl = EhURL.host(for: site)
+            let urlStr = "\(siteUrl)g/\(self.galleryInfo.gid)/\(self.galleryInfo.token)/\(detailPage > 0 ? "?p=\(detailPage)" : "")"
+            guard let url = URL(string: urlStr) else {
+                throw SpiderError.invalidUrl
+            }
 
-        let (data, _) = try await rateLimitedData(for: request)
-        let html = String(data: data, encoding: .utf8) ?? ""
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
+            request.setValue(EhURL.referer(for: site), forHTTPHeaderField: "Referer")
+            request.timeoutInterval = TimeInterval(AppSettings.shared.downloadTimeout)
 
-        // 从预览链接中提取 pTokens: /s/PTOKEN/GID-PAGE
-        let pattern = try! NSRegularExpression(pattern: #"/s/([0-9a-f]+)/\d+-(\d+)"#)
-        let matches = pattern.matches(in: html, range: NSRange(html.startIndex..., in: html))
-        for m in matches {
-            guard let ptRange = Range(m.range(at: 1), in: html),
-                  let pnRange = Range(m.range(at: 2), in: html) else { continue }
-            let pt = String(html[ptRange])
-            let pn = Int(html[pnRange]) ?? 0
-            spiderInfo.pTokenMap[pn - 1] = pt  // 1-based → 0-based
+            let (data, _) = try await self.rateLimitedData(for: request)
+            let html = String(data: data, encoding: .utf8) ?? ""
+
+            let pattern = try! NSRegularExpression(pattern: #"/s/([0-9a-f]+)/\d+-(\d+)"#)
+            let matches = pattern.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            for m in matches {
+                guard let ptRange = Range(m.range(at: 1), in: html),
+                      let pnRange = Range(m.range(at: 2), in: html) else { continue }
+                let pt = String(html[ptRange])
+                let pn = Int(html[pnRange]) ?? 0
+                self.updatePToken(index: pn - 1, token: pt)
+            }
         }
+        inFlightDetailPages[detailPage] = task
+        defer { inFlightDetailPages.removeValue(forKey: detailPage) }
+        try await task.value
 
-        // 再次检查
         if let token = spiderInfo.pTokenMap[index] {
             return token
         }
-
         throw SpiderError.pTokenNotFound
     }
 
     // MARK: - 网络请求
 
-    /// 通过 GET 获取页面 HTML (首次, 获取 showKey)
-    private func fetchPageHtml(gid: Int64, index: Int, pToken: String) async throws -> PageResult {
+    /// 通过 GET 获取页面 HTML（首次获取 showKey，或重试时携带 nl 换源）
+    private func fetchPageHtml(gid: Int64, index: Int, pToken: String, reloadKey: String? = nil) async throws -> PageResult {
         let site = AppSettings.shared.gallerySite
-        let urlString = EhURL.pageUrl(gid: gid, index: index, pToken: pToken, site: site)
+        let baseUrlString = EhURL.pageUrl(gid: gid, index: index, pToken: pToken, site: site)
+        let urlString: String
+        if let reloadKey, !reloadKey.isEmpty,
+           let encoded = reloadKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            urlString = "\(baseUrlString)?nl=\(encoded)"
+        } else {
+            urlString = baseUrlString
+        }
         guard let url = URL(string: urlString) else {
             throw SpiderError.invalidUrl
         }

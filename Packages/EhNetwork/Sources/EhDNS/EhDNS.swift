@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import EhSettings
 
 // MARK: - EhDNS 自定义 DNS 解析 (对应 Android EhHosts.kt)
@@ -54,17 +55,74 @@ public final class EhDNS: @unchecked Sendable {
 
     /// 用户自定义 Hosts (优先于内置)
     private var userHosts: [String: [String]] = [:]
-    /// 用于保护 userHosts 的并发访问
+    /// 用于保护 userHosts 与加密 DNS 同步状态的并发访问
     private let lock = NSLock()
+    /// 记录最近一次应用到系统 PrivacyContext 的加密 DNS 状态，避免重复配置
+    private var lastAppliedEncryptedDNS: (enabled: Bool, provider: DoHProvider)?
 
     /// DNS-over-HTTPS 提供商 URL
     public enum DoHProvider: String, CaseIterable, Sendable {
         case cloudflare = "https://cloudflare-dns.com/dns-query"
         case google = "https://dns.google/dns-query"
         case aliDNS = "https://dns.alidns.com/dns-query"
+
+        /// DoH 解析器的引导 IP 端点，避免解析 DoH 自身域名时依赖明文系统 DNS
+        public var bootstrapEndpoints: [NWEndpoint] {
+            switch self {
+            case .cloudflare:
+                return [
+                    .hostPort(host: "1.1.1.1", port: 443),
+                    .hostPort(host: "1.0.0.1", port: 443),
+                    .hostPort(host: "2606:4700:4700::1111", port: 443),
+                ]
+            case .google:
+                return [
+                    .hostPort(host: "8.8.8.8", port: 443),
+                    .hostPort(host: "8.8.4.4", port: 443),
+                ]
+            case .aliDNS:
+                return [
+                    .hostPort(host: "223.5.5.5", port: 443),
+                    .hostPort(host: "223.6.6.6", port: 443),
+                ]
+            }
+        }
     }
 
-    private init() {}
+    private init() {
+        syncSystemEncryptedDNS()
+    }
+
+    /// 同步系统级加密 DNS (`NWParameters.PrivacyContext.default`) 设置。
+    ///
+    /// This configures Apple's `Network.framework` transport layer to resolve hostnames via DoH
+    /// while preserving full TLS 1.3 SNI, certificate validation, HTTP/2, and HTTP/3 (QUIC)
+    /// across `URLSession` and `WebView`.
+    public func syncSystemEncryptedDNS(provider: DoHProvider = .cloudflare) {
+        let enabled = AppSettings.shared.dnsOverHttps
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let last = lastAppliedEncryptedDNS, last.enabled == enabled, last.provider == provider {
+            return
+        }
+        let wasEnabledByUs = lastAppliedEncryptedDNS?.enabled ?? false
+        lastAppliedEncryptedDNS = (enabled, provider)
+
+        if enabled {
+            if let dohURL = URL(string: provider.rawValue) {
+                NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
+                    true,
+                    fallbackResolver: .https(dohURL, serverAddresses: provider.bootstrapEndpoints)
+                )
+            }
+        } else if wasEnabledByUs {
+            NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
+                false,
+                fallbackResolver: nil
+            )
+        }
+    }
 
     // MARK: - 解析
 

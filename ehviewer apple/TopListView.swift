@@ -17,6 +17,7 @@ struct TopListView: View {
     /// 被推入父导航栈时，不创建自己的 NavigationStack，避免嵌套
     private var isPushed: Bool = false
     private var externalSelection: Binding<GalleryInfo?>?
+    private var overridesNavigationTitle: Bool = true
 
     private let periods = ["全部时间", "过去一年", "过去一个月", "昨天"]
 
@@ -26,9 +27,10 @@ struct TopListView: View {
 
     /// 嵌入自适应主导航时，将画廊交给父级决定是在右栏显示还是
     /// 在紧凑窗口中原生推入。
-    init(selection: Binding<GalleryInfo?>) {
+    init(selection: Binding<GalleryInfo?>, overridesNavigationTitle: Bool = true) {
         self.isPushed = true
         self.externalSelection = selection
+        self.overridesNavigationTitle = overridesNavigationTitle
     }
 
     /// 从排行榜链接中解析画廊 gid 和 token
@@ -109,7 +111,7 @@ struct TopListView: View {
                     Button("重试") {
                         Task { await vm.load(forceRefresh: true) }
                     }
-                    .buttonStyle(.bordered)
+                    .adaptiveGlassButton()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -149,13 +151,26 @@ struct TopListView: View {
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity)
-        .navigationTitle("排行榜")
+        .modifier(OptionalNavigationTitleModifier(title: overridesNavigationTitle ? "排行榜" : nil))
         .onChange(of: vm.categoryNames) { _, names in
             if selectedCategory >= names.count {
                 selectedCategory = 0
             }
         }
         .task { await vm.load() }
+    }
+}
+
+private struct OptionalNavigationTitleModifier: ViewModifier {
+    let title: String?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let title {
+            content.navigationTitle(title)
+        } else {
+            content
+        }
     }
 }
 

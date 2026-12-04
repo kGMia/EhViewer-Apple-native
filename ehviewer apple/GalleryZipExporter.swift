@@ -8,6 +8,8 @@
 
 import Foundation
 import SwiftUI
+import CoreTransferable
+import UniformTypeIdentifiers
 import EhDownload
 #if os(iOS)
 import UIKit
@@ -143,6 +145,28 @@ nonisolated enum GalleryZipExporter {
     }
 }
 
+nonisolated struct TransferableGalleryArchive: Transferable, Sendable {
+    let gid: Int64
+    let title: String
+    let directory: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .zip) { archive in
+            let zipURL = try await Task.detached(priority: .userInitiated) {
+                try GalleryZipExporter.createPureImageZip(
+                    from: archive.directory,
+                    gid: archive.gid,
+                    title: archive.title
+                )
+            }.value
+            return SentTransferredFile(zipURL)
+        }
+        .suggestedFileName { archive in
+            "\(GalleryZipExporter.sanitizedArchiveStem(title: archive.title, gid: archive.gid)).zip"
+        }
+    }
+}
+
 struct ShareableZipItem: Identifiable {
     let id = UUID()
     let url: URL
@@ -153,7 +177,19 @@ struct SystemShareSheet: UIViewControllerRepresentable {
     let items: [Any]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = controller.popoverPresentationController, popover.sourceView == nil {
+            let windowScene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+                ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            if let rootView = windowScene?.keyWindow?.rootViewController?.view {
+                popover.sourceView = rootView
+                popover.sourceRect = CGRect(x: rootView.bounds.midX, y: rootView.bounds.midY, width: 1, height: 1)
+                popover.permittedArrowDirections = []
+            }
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
@@ -162,12 +198,20 @@ struct SystemShareSheet: UIViewControllerRepresentable {
 @MainActor
 enum MacSharePresenter {
     static func presentSharePicker(for url: URL) {
+        let picker = NSSharingServicePicker(items: [url])
+        if let event = NSApp.currentEvent,
+           let eventWindow = event.window,
+           let contentView = eventWindow.contentView {
+            let pt = contentView.convert(event.locationInWindow, from: nil)
+            let anchorRect = NSRect(x: pt.x, y: pt.y, width: 1, height: 1)
+            picker.show(relativeTo: anchorRect, of: contentView, preferredEdge: .minY)
+            return
+        }
         guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
               let contentView = window.contentView else {
             NSWorkspace.shared.activateFileViewerSelecting([url])
             return
         }
-        let picker = NSSharingServicePicker(items: [url])
         let anchorRect = NSRect(
             x: contentView.bounds.midX,
             y: contentView.bounds.midY,

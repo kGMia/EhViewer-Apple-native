@@ -34,7 +34,7 @@ struct FilterView: View {
                             Button("屏蔽") {
                                 vm.quickBlock(tag: preset.tag)
                             }
-                            .buttonStyle(.bordered)
+                            .adaptiveGlassButton()
                             .tint(.red)
                         }
                     }

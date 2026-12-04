@@ -7,6 +7,7 @@
 
 import Foundation
 import BackgroundTasks
+import CryptoKit
 import EhDownload
 import os
 
@@ -15,8 +16,10 @@ import os
 nonisolated final class BackgroundDownloadManager: NSObject, @unchecked Sendable {
     static let shared = BackgroundDownloadManager()
 
-    private let downloadTaskIdentifier = "Stellatrix.ehviewer-apple.download"
-    private let refreshTaskIdentifier = "Stellatrix.ehviewer-apple.refresh"
+    private static let bundleID = Bundle.main.bundleIdentifier ?? "kgmia.ehviewer-apple"
+    private let downloadTaskIdentifier = "\(bundleID).download"
+    private let refreshTaskIdentifier = "\(bundleID).refresh"
+    private let backgroundSessionIdentifier = "\(bundleID).background-session"
 
     private let sessionLock = OSAllocatedUnfairLock<URLSession?>(initialState: nil)
     private let activeTasks = OSAllocatedUnfairLock<[Int: DownloadTaskInfo]>(initialState: [:])
@@ -33,7 +36,7 @@ nonisolated final class BackgroundDownloadManager: NSObject, @unchecked Sendable
     private var backgroundSession: URLSession {
         sessionLock.withLock { existing in
             if let existing { return existing }
-            let config = URLSessionConfiguration.background(withIdentifier: "com.stellatrix.ehviewer.background")
+            let config = URLSessionConfiguration.background(withIdentifier: backgroundSessionIdentifier)
             config.isDiscretionary = false
             config.sessionSendsLaunchEvents = true
             config.allowsCellularAccess = true
@@ -41,6 +44,17 @@ nonisolated final class BackgroundDownloadManager: NSObject, @unchecked Sendable
             existing = session
             return session
         }
+    }
+
+    private var resumeDataDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("background_resume_data", isDirectory: true)
+    }
+
+    private func resumeDataURL(for sourceURL: URL) -> URL {
+        let digest = SHA256.hash(data: Data(sourceURL.absoluteString.utf8))
+        let filename = digest.map { String(format: "%02x", $0) }.joined()
+        return resumeDataDirectory.appendingPathComponent("\(filename).resumedata", isDirectory: false)
     }
 
     private override init() {
@@ -80,21 +94,28 @@ nonisolated final class BackgroundDownloadManager: NSObject, @unchecked Sendable
     /// 调度后台下载任务
     func scheduleBackgroundDownload() {
         #if os(iOS) && !targetEnvironment(simulator)
-        let identifier = downloadTaskIdentifier
-        Task.detached(priority: .utility) {
-            let request = BGProcessingTaskRequest(identifier: identifier)
-            request.requiresNetworkConnectivity = true
-            request.requiresExternalPower = false
-            do {
-                if #available(iOS 27.0, *) {
-                    try await BGTaskScheduler.shared.submitTaskRequest(request)
-                } else {
-                    try BGTaskScheduler.shared.submit(request)
-                }
-                debugLog("Background download task scheduled")
-            } catch {
-                debugLog("Failed to schedule background download: \(error)")
+        Task.detached(priority: .utility) { [self] in
+            await self.scheduleBackgroundDownloadIfNeeded()
+        }
+        #endif
+    }
+
+    /// 仅在存在待处理下载任务时提交后台下载请求
+    func scheduleBackgroundDownloadIfNeeded() async {
+        #if os(iOS) && !targetEnvironment(simulator)
+        guard await DownloadManager.shared.hasPendingWork() else { return }
+        let request = BGProcessingTaskRequest(identifier: downloadTaskIdentifier)
+        request.requiresNetworkConnectivity = true
+        request.requiresExternalPower = false
+        do {
+            if #available(iOS 27.0, *) {
+                try await BGTaskScheduler.shared.submitTaskRequest(request)
+            } else {
+                try BGTaskScheduler.shared.submit(request)
             }
+            debugLog("Background download task scheduled")
+        } catch {
+            debugLog("Failed to schedule background download: \(error)")
         }
         #endif
     }
@@ -144,24 +165,29 @@ nonisolated final class BackgroundDownloadManager: NSObject, @unchecked Sendable
     }
 
     private func handleBackgroundDownload(task: BGProcessingTask) {
-        scheduleBackgroundDownload() // 重新调度下次
         let box = BackgroundTaskBox(task)
 
-        task.expirationHandler = {
-            // BGProcessingTask 过期时, 暂停活跃下载 (保留 stateWait 以便恢复)
-            Task {
-                await DownloadManager.shared.pauseActiveIfNeeded()
-                box.complete(success: false)
+        // 恢复下载队列中等待的任务，并等待其完成或被系统过期中断
+        let workTask = Task {
+            guard await DownloadManager.shared.hasPendingWork() else {
+                box.complete(success: true)
+                return
+            }
+            await DownloadManager.shared.resumeAllWaiting()
+            await DownloadManager.shared.waitForBackgroundCompletion()
+            if !Task.isCancelled {
+                box.complete(success: true)
             }
         }
 
-        // 恢复下载队列中等待的任务
-        Task {
-            await DownloadManager.shared.resumeAllWaiting()
-            // 等待当前任务完成或被系统打断
-            // BGProcessingTask 最多有几分钟的执行时间
-            try? await Task.sleep(for: .seconds(2))
-            box.complete(success: true)
+        task.expirationHandler = { [weak self] in
+            workTask.cancel()
+            // BGProcessingTask 过期时, 暂停活跃下载 (保留 stateWait 以便恢复) 并按需重新调度
+            Task {
+                await DownloadManager.shared.pauseActiveIfNeeded()
+                await self?.scheduleBackgroundDownloadIfNeeded()
+                box.complete(success: false)
+            }
         }
     }
 
@@ -186,10 +212,17 @@ nonisolated final class BackgroundDownloadManager: NSObject, @unchecked Sendable
 
     // MARK: - Download Methods
 
-    /// 开始下载图片 (后台兼容)
+    /// 开始下载图片 (后台兼容，支持基于磁盘的断点续传)
     func downloadImage(url: URL, to destination: URL, completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
-        let task = backgroundSession.downloadTask(with: url)
-        let taskInfo = DownloadTaskInfo(destinationURL: destination, completion: completion)
+        let resumeFileURL = resumeDataURL(for: url)
+        let task: URLSessionDownloadTask
+        if let resumeData = try? Data(contentsOf: resumeFileURL), !resumeData.isEmpty {
+            try? FileManager.default.removeItem(at: resumeFileURL)
+            task = backgroundSession.downloadTask(withResumeData: resumeData)
+        } else {
+            task = backgroundSession.downloadTask(with: url)
+        }
+        let taskInfo = DownloadTaskInfo(sourceURL: url, destinationURL: destination, completion: completion)
         activeTasks.withLock { $0[task.taskIdentifier] = taskInfo }
         task.resume()
     }
@@ -202,6 +235,8 @@ extension BackgroundDownloadManager: URLSessionDownloadDelegate {
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         let taskInfo = activeTasks.withLock { $0[downloadTask.taskIdentifier] }
         guard let taskInfo else { return }
+
+        try? FileManager.default.removeItem(at: resumeDataURL(for: taskInfo.sourceURL))
 
         do {
             // 如果目标文件已存在，先删除
@@ -228,13 +263,13 @@ extension BackgroundDownloadManager: URLSessionDownloadDelegate {
         guard let error = error,
               let taskInfo else { return }
 
-        // 保存 resume data 以支持断点续传
+        // 将 resume data 持久化到 Caches 目录以支持断点续传
         if let nsError = error as NSError?,
            let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-            // 存储 resume data，下次可以恢复下载
-            let key = "resumeData_\(task.taskIdentifier)"
-            UserDefaults.standard.set(resumeData, forKey: key)
-            debugLog("[BackgroundDownload] 已保存 resume data (\(resumeData.count) bytes)，可断点续传")
+            let resumeFileURL = resumeDataURL(for: taskInfo.sourceURL)
+            try? FileManager.default.createDirectory(at: resumeDataDirectory, withIntermediateDirectories: true)
+            try? resumeData.write(to: resumeFileURL, options: .atomic)
+            debugLog("[BackgroundDownload] 已保存 resume data (\(resumeData.count) bytes) 到磁盘，可断点续传")
         }
 
         taskInfo.completion(.failure(error))
@@ -253,6 +288,7 @@ extension BackgroundDownloadManager: URLSessionDownloadDelegate {
 // MARK: - Download Task Info
 
 private nonisolated struct DownloadTaskInfo: Sendable {
+    let sourceURL: URL
     let destinationURL: URL
     let completion: @Sendable (Result<URL, Error>) -> Void
 }

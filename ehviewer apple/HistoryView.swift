@@ -48,7 +48,7 @@ struct HistoryView: View {
             }
         }
         .task {
-            await vm.loadHistory()
+            await vm.observeHistory()
         }
         .sheet(item: $favoritePickerGallery) { gallery in
             FavoriteSlotPicker(
@@ -80,6 +80,7 @@ struct HistoryView: View {
                     historyList
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.top, filteredRecords.isEmpty ? floatingHeaderInset : 0)
 
             Group {
@@ -287,6 +288,20 @@ struct HistoryView: View {
 class HistoryViewModel {
     var records: [HistoryRecord] = []
     var showClearConfirm = false
+
+    func observeHistory() async {
+        let limit = AppSettings.shared.historyInfoSize
+        do {
+            for try await updated in EhDatabase.shared.observeHistory(limit: limit) {
+                guard !Task.isCancelled else { break }
+                records = updated
+            }
+        } catch is CancellationError {
+            // 视图离开时取消数据库监听
+        } catch {
+            debugLog("Failed to observe history: \(error)")
+        }
+    }
 
     func loadHistory() async {
         let limit = AppSettings.shared.historyInfoSize

@@ -131,10 +131,10 @@ struct GalleryDetailView: View {
     @State private var showFavoritePicker = false
     @State private var showAddTagSheet = false
     @State private var newGalleryTags = ""
-    @State private var isCompactHeaderVisible = false
     @State private var coverGlowPalette: CoverGlowPalette?
     @State private var coverGlowSamplingKey: String?
     @State private var linkedCommentGallery: GalleryInfo?
+    @State private var selectedTagDestination: TagSearchDestination?
     #if os(macOS)
     @State private var auxiliaryRoute: GalleryAuxiliaryRoute?
     #endif
@@ -172,11 +172,13 @@ struct GalleryDetailView: View {
         .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(galleryDetailBackAction != nil)
         .toolbar(
             galleryDetailBackAction != nil ? .hidden : .visible,
             for: .navigationBar
         )
         .toolbarBackground(.hidden, for: .navigationBar)
+        .enableInteractivePopGesture(galleryDetailBackAction != nil)
         #endif
         #if os(iOS)
         .fullScreenCover(item: $vm.readerLaunchItem) { item in
@@ -195,11 +197,13 @@ struct GalleryDetailView: View {
             let loadingGID = gallery.gid
             // 画廊 ID 变更时重置 VM 状态并重新加载 (修复 SwiftUI 视图复用 bug)
             vm.reset()
-            isCompactHeaderVisible = false
             coverGlowPalette = nil
             coverGlowSamplingKey = nil
             // Detail owns the critical path. My Tags and Spotlight used to
             // compete with its first network request and delayed presentation.
+            #if os(iOS)
+            TagContextMenuSymbolWarmup.warmIfNeeded()
+            #endif
             await vm.loadDetail(gid: loadingGID, token: gallery.token)
             guard !Task.isCancelled else { return }
             async let tagLoad: Void = vm.loadMyTags()
@@ -216,6 +220,15 @@ struct GalleryDetailView: View {
         ))
         .navigationDestination(item: $linkedCommentGallery) { gallery in
             GalleryDetailView(gallery: gallery)
+                .environment(
+                    \.galleryDetailBackAction,
+                    galleryDetailBackAction != nil
+                        ? GalleryDetailBackAction { linkedCommentGallery = nil }
+                        : nil
+                )
+        }
+        .navigationDestination(item: $selectedTagDestination) { destination in
+            GalleryListView(mode: .tag(keyword: destination.tag), isPushed: true)
         }
         #if os(macOS)
         .sheet(item: $auxiliaryRoute) { route in
@@ -245,7 +258,6 @@ struct GalleryDetailView: View {
                     Task { await vm.rateGallery(gid: gallery.gid, token: gallery.token, rating: rating) }
                 }
             )
-            .presentationDetents([.height(200)])
         }
         .sheet(isPresented: $showAddTagSheet) {
             AddGalleryTagsSheet(
@@ -257,11 +269,6 @@ struct GalleryDetailView: View {
                 },
                 onSubmit: submitNewGalleryTags
             )
-            #if os(iOS)
-            .presentationDetents([.height(300)])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(.regularMaterial)
-            #endif
         }
         .alert("标签操作失败", isPresented: Binding(
             get: { vm.tagErrorMessage != nil },
@@ -679,7 +686,7 @@ struct GalleryDetailView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .frame(width: width, height: height)
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     .shadow(
                         color: coverShadowColor(for: coverGlowPalette),
                         radius: max(5, width * 0.09),
@@ -689,7 +696,7 @@ struct GalleryDetailView: View {
         } placeholder: {
             Color(.secondarySystemBackground)
                 .frame(width: width, height: height)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
         // 为扩散层预留真实绘制空间，避免外沿被父布局过早裁切。
         .frame(width: width * 1.96, height: height * 1.70)
@@ -719,9 +726,6 @@ struct GalleryDetailView: View {
         let middleOpacity = (colorScheme == .light ? 0.54 : 0.48) * accessibilityFactor
         let nearOpacity = (colorScheme == .light ? 0.34 : 0.30) * accessibilityFactor
         return ZStack {
-            // 三个同源连续色场组成高斯混合衰减：近层建立接触色，中层
-            // 承担主要反射，远层用更低密度延伸尾部。各层没有硬边，叠加后
-            // 从封面向背景的 alpha 曲线连续，避免两级模糊交界处的视觉台阶。
             shape
                 .fill(field)
                 .frame(width: width * 1.04, height: height * 1.025)
@@ -740,7 +744,6 @@ struct GalleryDetailView: View {
                 .blur(radius: max(5, width * 0.105))
                 .opacity(strength * nearOpacity)
         }
-        .drawingGroup()
         .allowsHitTesting(false)
     }
 
@@ -841,9 +844,7 @@ struct GalleryDetailView: View {
                     width: coverWidth,
                     height: coverHeight,
                     cornerRadius: 8,
-                    // 紧凑标题出现后，完整标题已离开视口；停止其昂贵的模糊层，
-                    // 避免同时渲染两套 MeshGradient。
-                    glowStrength: isCompactHeaderVisible ? 0 : 0.94
+                    glowStrength: 0.94
                 )
                 .frame(width: coverWidth + 12, height: coverHeight + 12)
 
@@ -1106,120 +1107,58 @@ struct GalleryDetailView: View {
         .padding(.bottom, 12)
     }
 
-    /// 标签按钮 — Split/三栏布局: 推入左侧导航栈; iPhone compact: NavigationLink 推入当前栈
+    private func handleTagTap(_ fullTag: String) {
+        if let gallerySearchNavigationAction {
+            gallerySearchNavigationAction.searchFromGallery(fullTag, gallery)
+        } else if let tagNav = tagNavigationAction {
+            tagNav.navigate(fullTag)
+        } else {
+            selectedTagDestination = TagSearchDestination(tag: fullTag)
+        }
+    }
+
+    private func openTagWiki(_ fullTag: String) {
+        let wikiTitle = fullTag.split(separator: ":", maxSplits: 1).last.map(String.init) ?? fullTag
+        if let encodedTitle = wikiTitle.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let url = URL(string: "https://ehwiki.org/wiki/\(encodedTitle)") {
+            openURL(url)
+        }
+    }
+
+    /// 标签按钮 — iOS 使用原生 UIKit UIContextMenuInteraction 胶囊视图，彻底绕开 SwiftUI
+    /// 首次长按在大型 FlowLayout 中触发数秒主线程卡死的桥接问题；macOS 沿用 SwiftUI Button。
     @ViewBuilder
     private func tagButton(label: String, fullTag: String) -> some View {
         let isMyTag = vm.isMyTag(fullTag)
         let voteStatus = vm.tagVoteStatus(fullTag)
-        if let gallerySearchNavigationAction {
-            Button {
-                gallerySearchNavigationAction.searchFromGallery(fullTag, gallery)
-            } label: {
-                tagLabel(label, isMyTag: isMyTag, voteStatus: voteStatus)
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
-                tagContextMenu(label: label, fullTag: fullTag, voteStatus: voteStatus)
-            }
-        } else if let tagNav = tagNavigationAction {
-            // iPad/macOS Split 布局: 用 Button 推入左侧 content/sidebar 列的 NavigationStack
-            Button {
-                tagNav.navigate(fullTag)
-            } label: {
-                tagLabel(label, isMyTag: isMyTag, voteStatus: voteStatus)
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
-                tagContextMenu(label: label, fullTag: fullTag, voteStatus: voteStatus)
-            }
-        } else {
-            // iPhone compact: NavigationLink 推入同一 NavigationStack
-            NavigationLink {
-                GalleryListView(mode: .tag(keyword: fullTag), isPushed: true)
-            } label: {
-                tagLabel(label, isMyTag: isMyTag, voteStatus: voteStatus)
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
-                tagContextMenu(label: label, fullTag: fullTag, voteStatus: voteStatus)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func tagContextMenu(
-        label: String,
-        fullTag: String,
-        voteStatus: GalleryTagVoteStatus
-    ) -> some View {
-        switch voteStatus {
-        case .none:
-            Button {
-                submitTagVote(fullTag, vote: 1)
-            } label: {
-                Label("赞同标签", systemImage: "hand.thumbsup")
-            }
-            .disabled(vm.isUpdatingTag(fullTag))
-
-            Button {
-                submitTagVote(fullTag, vote: -1)
-            } label: {
-                Label("反对标签", systemImage: "hand.thumbsdown")
-            }
-            .disabled(vm.isUpdatingTag(fullTag))
-        case .up:
-            Button {
-                // EH 使用相反方向的投票撤回标签投票。
-                submitTagVote(fullTag, vote: -1)
-            } label: {
-                Label("撤回标签赞同", systemImage: "arrow.uturn.backward.circle")
-            }
-            .disabled(vm.isUpdatingTag(fullTag))
-        case .down:
-            Button {
-                submitTagVote(fullTag, vote: 1)
-            } label: {
-                Label("撤回标签反对", systemImage: "arrow.uturn.backward.circle")
-            }
-            .disabled(vm.isUpdatingTag(fullTag))
-        }
-
-        Divider()
-
-        if AppSettings.shared.isTagBlocked(fullTag) {
-            Button {
-                AppSettings.shared.unblockTag(fullTag)
-            } label: {
-                Label("取消屏蔽此标签", systemImage: "eye")
-            }
-        } else {
-            Button(role: .destructive) {
-                AppSettings.shared.blockTag(fullTag)
-            } label: {
-                Label("屏蔽此标签", systemImage: "eye.slash")
-            }
-        }
-
+        #if os(iOS)
+        NativeIOSTagPill(
+            label: label,
+            fullTag: fullTag,
+            isMyTag: isMyTag,
+            voteStatus: voteStatus,
+            isUpdating: vm.isUpdatingTag(fullTag),
+            onTap: { handleTagTap(fullTag) },
+            onVote: { vote in submitTagVote(fullTag, vote: vote) },
+            onOpenWiki: { openTagWiki(fullTag) }
+        )
+        #else
         Button {
-            let wikiTitle = fullTag.split(separator: ":", maxSplits: 1).last.map(String.init) ?? fullTag
-            if let encodedTitle = wikiTitle.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-               let url = URL(string: "https://ehwiki.org/wiki/\(encodedTitle)") {
-                openURL(url)
-            }
+            handleTagTap(fullTag)
         } label: {
-            Label("在 EHWiki 检视定义", systemImage: "book")
+            tagLabel(label, isMyTag: isMyTag, voteStatus: voteStatus)
         }
-
-        Button {
-            #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(fullTag, forType: .string)
-            #else
-            UIPasteboard.general.string = fullTag
-            #endif
-        } label: {
-            Label("拷贝标签文本", systemImage: "doc.on.doc")
+        .buttonStyle(.plain)
+        .contextMenu {
+            GalleryTagContextMenu(
+                fullTag: fullTag,
+                voteStatus: voteStatus,
+                isUpdating: vm.isUpdatingTag(fullTag),
+                onVote: { vote in submitTagVote(fullTag, vote: vote) },
+                onOpenWiki: { openTagWiki(fullTag) }
+            )
         }
+        #endif
     }
 
     private func tagLabel(
@@ -1500,7 +1439,7 @@ struct GalleryDetailView: View {
             Button("重试") {
                 Task { await vm.loadDetail(gid: gallery.gid, token: gallery.token) }
             }
-            .buttonStyle(.bordered)
+            .adaptiveGlassButton()
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)
@@ -1573,19 +1512,27 @@ private struct DetailCompactHeaderScrollContainer<Content: View, Header: View>: 
 
     var body: some View {
         ScrollView {
+            // 使用顶部 240pt 哨兵 + onScrollVisibilityChange 替代 onScrollGeometryChange：
+            // macOS 上 onScrollGeometryChange 会破坏 AppKit 响应式滚动并每帧触发同步几何计算，
+            // 而 onScrollVisibilityChange 仅在越过 240pt 阈值瞬间回调一次。
             content()
-        }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            max(0, geometry.contentOffset.y + geometry.contentInsets.top) >= 240
-        } action: { _, isVisible in
-            if isCompactHeaderVisible != isVisible {
-                isCompactHeaderVisible = isVisible
-            }
+                .overlay(alignment: .top) {
+                    Color.clear
+                        .frame(height: 240)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .onScrollVisibilityChange(threshold: 0.01) { isHeaderInView in
+                            let shouldShowCompact = !isHeaderInView
+                            if isCompactHeaderVisible != shouldShowCompact {
+                                isCompactHeaderVisible = shouldShowCompact
+                            }
+                        }
+                }
         }
         .overlay(alignment: .top) {
             if isCompactHeaderVisible {
                 compactHeader()
-                    .glassEffect(.regular, in: .rect(cornerRadius: 24))
+                    .adaptiveGlassSurface(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                     .padding(.horizontal, 8)
                     .padding(.top, 6)
                     .transition(.opacity.combined(with: .offset(y: reduceMotion ? 0 : -8)))
@@ -1599,3 +1546,363 @@ private struct DetailCompactHeaderScrollContainer<Content: View, Header: View>: 
         }
     }
 }
+
+/// 独立隔离的标签上下文菜单视图：避免长按弹出或屏蔽状态变化时触发整个 GalleryDetailView 重算。
+private struct GalleryTagContextMenu: View {
+    let fullTag: String
+    let voteStatus: GalleryTagVoteStatus
+    let isUpdating: Bool
+    let onVote: (Int) -> Void
+    let onOpenWiki: () -> Void
+
+    var body: some View {
+        Section {
+            switch voteStatus {
+            case .none:
+                Button {
+                    onVote(1)
+                } label: {
+                    Label("赞同标签", systemImage: "hand.thumbsup")
+                }
+                .disabled(isUpdating)
+
+                Button {
+                    onVote(-1)
+                } label: {
+                    Label("反对标签", systemImage: "hand.thumbsdown")
+                }
+                .disabled(isUpdating)
+            case .up:
+                Button {
+                    // EH 使用相反方向的投票撤回标签投票。
+                    onVote(-1)
+                } label: {
+                    Label("撤回标签赞同", systemImage: "arrow.uturn.backward.circle")
+                }
+                .disabled(isUpdating)
+            case .down:
+                Button {
+                    onVote(1)
+                } label: {
+                    Label("撤回标签反对", systemImage: "arrow.uturn.backward.circle")
+                }
+                .disabled(isUpdating)
+            }
+        } header: {
+            Text(verbatim: fullTag)
+        }
+
+        Divider()
+
+        if AppSettings.shared.isTagBlocked(fullTag) {
+            Button {
+                AppSettings.shared.unblockTag(fullTag)
+            } label: {
+                Label("取消屏蔽此标签", systemImage: "eye")
+            }
+        } else {
+            Button(role: .destructive) {
+                AppSettings.shared.blockTag(fullTag)
+            } label: {
+                Label("屏蔽此标签", systemImage: "eye.slash")
+            }
+        }
+
+        Button(action: onOpenWiki) {
+            Label("在 EHWiki 检视定义", systemImage: "book")
+        }
+
+        Button {
+            #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(fullTag, forType: .string)
+            #else
+            UIPasteboard.general.string = fullTag
+            #endif
+        } label: {
+            Label("拷贝标签文本", systemImage: "doc.on.doc")
+        }
+    }
+}
+
+#if os(iOS)
+/// 原生 UIKit 标签胶囊：直接使用 UIContextMenuInteraction 构建 UIMenu 与胶囊预览，
+/// 避免 SwiftUI `.contextMenu` 在包含大量标签的 FlowLayout 中首次长按出现数秒卡死。
+private struct NativeIOSTagPill: UIViewRepresentable {
+    let label: String
+    let fullTag: String
+    let isMyTag: Bool
+    let voteStatus: GalleryTagVoteStatus
+    let isUpdating: Bool
+    let onTap: () -> Void
+    let onVote: (Int) -> Void
+    let onOpenWiki: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> TagPillUIView {
+        let view = TagPillUIView()
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        view.addGestureRecognizer(tap)
+        let menuInteraction = UIContextMenuInteraction(delegate: context.coordinator)
+        view.addInteraction(menuInteraction)
+        apply(to: view, coordinator: context.coordinator)
+        return view
+    }
+
+    func updateUIView(_ uiView: TagPillUIView, context: Context) {
+        apply(to: uiView, coordinator: context.coordinator)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TagPillUIView, context: Context) -> CGSize? {
+        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        return uiView.measuredSize(maxWidth: maxWidth)
+    }
+
+    private func apply(to view: TagPillUIView, coordinator: Coordinator) {
+        coordinator.fullTag = fullTag
+        coordinator.voteStatus = voteStatus
+        coordinator.isUpdating = isUpdating
+        coordinator.onTap = onTap
+        coordinator.onVote = onVote
+        coordinator.onOpenWiki = onOpenWiki
+        view.configure(label: label, isMyTag: isMyTag, voteStatus: voteStatus)
+    }
+
+    final class TagPillUIView: UIView {
+        private let textLabel = UILabel()
+        private let voteIconView = UIImageView()
+        private var currentText = ""
+        private var isMyTag = false
+        private var voteStatus: GalleryTagVoteStatus = .none
+
+        private let horizontalPadding: CGFloat = 8
+        private let verticalPadding: CGFloat = 3
+        private let iconSpacing: CGFloat = 3
+        private let iconSize: CGFloat = 10
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = true
+            isAccessibilityElement = true
+            accessibilityTraits = .button
+            layer.cornerCurve = .continuous
+
+            textLabel.font = UIFont.preferredFont(forTextStyle: .caption1)
+            textLabel.adjustsFontForContentSizeCategory = true
+            textLabel.lineBreakMode = .byTruncatingTail
+            textLabel.numberOfLines = 1
+            addSubview(textLabel)
+
+            voteIconView.contentMode = .scaleAspectFit
+            voteIconView.isHidden = true
+            addSubview(voteIconView)
+
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+                self.applyColors()
+            }
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        func configure(label: String, isMyTag: Bool, voteStatus: GalleryTagVoteStatus) {
+            self.currentText = label
+            self.isMyTag = isMyTag
+            self.voteStatus = voteStatus
+
+            textLabel.text = label
+            accessibilityLabel = label
+
+            if voteStatus != .none {
+                let symbolName = voteStatus == .up ? "hand.thumbsup.fill" : "hand.thumbsdown.fill"
+                let config = UIImage.SymbolConfiguration(pointSize: 8, weight: .semibold)
+                voteIconView.image = UIImage(systemName: symbolName, withConfiguration: config)
+                voteIconView.isHidden = false
+            } else {
+                voteIconView.image = nil
+                voteIconView.isHidden = true
+            }
+
+            applyColors()
+            setNeedsLayout()
+        }
+
+        override func tintColorDidChange() {
+            super.tintColorDidChange()
+            applyColors()
+        }
+
+        private func applyColors() {
+            let accent = tintColor ?? .systemBlue
+            textLabel.textColor = isMyTag ? accent : .label
+            voteIconView.tintColor = accent
+            backgroundColor = isMyTag ? accent.withAlphaComponent(0.12) : .tertiarySystemFill
+            layer.borderWidth = isMyTag ? 0.75 : 0
+            layer.borderColor = isMyTag ? accent.withAlphaComponent(0.28).cgColor : nil
+        }
+
+        func measuredSize(maxWidth: CGFloat) -> CGSize {
+            let hasIcon = voteStatus != .none
+            let iconExtra = hasIcon ? (iconSpacing + iconSize) : 0
+            let availableTextWidth = max(1, maxWidth - horizontalPadding * 2 - iconExtra)
+            let textSize = textLabel.sizeThatFits(CGSize(width: availableTextWidth, height: .greatestFiniteMagnitude))
+            let width = min(maxWidth, ceil(textSize.width) + horizontalPadding * 2 + iconExtra)
+            let height = ceil(max(textSize.height, iconSize)) + verticalPadding * 2
+            return CGSize(width: width, height: height)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            layer.cornerRadius = bounds.height / 2
+            let hasIcon = !voteIconView.isHidden
+            let iconExtra = hasIcon ? (iconSpacing + iconSize) : 0
+            let textWidth = max(0, bounds.width - horizontalPadding * 2 - iconExtra)
+            let textHeight = bounds.height - verticalPadding * 2
+            textLabel.frame = CGRect(
+                x: horizontalPadding,
+                y: verticalPadding,
+                width: textWidth,
+                height: textHeight
+            )
+            if hasIcon {
+                voteIconView.frame = CGRect(
+                    x: textLabel.frame.maxX + iconSpacing,
+                    y: (bounds.height - iconSize) / 2,
+                    width: iconSize,
+                    height: iconSize
+                )
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+        var fullTag: String = ""
+        var voteStatus: GalleryTagVoteStatus = .none
+        var isUpdating: Bool = false
+        var onTap: (() -> Void)?
+        var onVote: ((Int) -> Void)?
+        var onOpenWiki: (() -> Void)?
+
+        @objc func handleTap() {
+            onTap?()
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configurationForMenuAtLocation location: CGPoint
+        ) -> UIContextMenuConfiguration? {
+            let tag = fullTag
+            let status = voteStatus
+            let updating = isUpdating
+            let voteAction = onVote
+            let openWiki = onOpenWiki
+
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                var voteItems: [UIMenuElement] = []
+                let attrs: UIMenuElement.Attributes = updating ? [.disabled] : []
+                switch status {
+                case .none:
+                    voteItems.append(UIAction(
+                        title: AppLocalization.localized("赞同标签"),
+                        image: UIImage(systemName: "hand.thumbsup"),
+                        attributes: attrs
+                    ) { _ in voteAction?(1) })
+                    voteItems.append(UIAction(
+                        title: AppLocalization.localized("反对标签"),
+                        image: UIImage(systemName: "hand.thumbsdown"),
+                        attributes: attrs
+                    ) { _ in voteAction?(-1) })
+                case .up:
+                    voteItems.append(UIAction(
+                        title: AppLocalization.localized("撤回标签赞同"),
+                        image: UIImage(systemName: "arrow.uturn.backward.circle"),
+                        attributes: attrs
+                    ) { _ in voteAction?(-1) })
+                case .down:
+                    voteItems.append(UIAction(
+                        title: AppLocalization.localized("撤回标签反对"),
+                        image: UIImage(systemName: "arrow.uturn.backward.circle"),
+                        attributes: attrs
+                    ) { _ in voteAction?(1) })
+                }
+
+                let voteSection = UIMenu(title: "", options: .displayInline, children: voteItems)
+
+                var utilityItems: [UIMenuElement] = []
+                if AppSettings.shared.isTagBlocked(tag) {
+                    utilityItems.append(UIAction(
+                        title: AppLocalization.localized("取消屏蔽此标签"),
+                        image: UIImage(systemName: "eye")
+                    ) { _ in AppSettings.shared.unblockTag(tag) })
+                } else {
+                    utilityItems.append(UIAction(
+                        title: AppLocalization.localized("屏蔽此标签"),
+                        image: UIImage(systemName: "eye.slash"),
+                        attributes: .destructive
+                    ) { _ in AppSettings.shared.blockTag(tag) })
+                }
+
+                utilityItems.append(UIAction(
+                    title: AppLocalization.localized("在 EHWiki 检视定义"),
+                    image: UIImage(systemName: "book")
+                ) { _ in openWiki?() })
+
+                utilityItems.append(UIAction(
+                    title: AppLocalization.localized("拷贝标签文本"),
+                    image: UIImage(systemName: "doc.on.doc")
+                ) { _ in UIPasteboard.general.string = tag })
+
+                let utilitySection = UIMenu(title: "", options: .displayInline, children: utilityItems)
+                return UIMenu(title: tag, children: [voteSection, utilitySection])
+            }
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
+        ) -> UITargetedPreview? {
+            guard let view = interaction.view else { return nil }
+            let params = UIPreviewParameters()
+            params.backgroundColor = .clear
+            params.visiblePath = UIBezierPath(
+                roundedRect: view.bounds,
+                cornerRadius: view.bounds.height / 2
+            )
+            return UITargetedPreview(view: view, parameters: params)
+        }
+    }
+}
+
+/// 后台预热标签菜单所需的 SF Symbol 字形与屏蔽标签缓存，消除 iOS 首次长按标签时的卡顿。
+private enum TagContextMenuSymbolWarmup {
+    @MainActor private static var didWarm = false
+
+    @MainActor static func warmIfNeeded() {
+        guard !didWarm else { return }
+        didWarm = true
+        _ = AppSettings.shared.blockedTags
+        // 提前建立 CoreHaptics 连接，减少首次触发 UIContextMenuInteraction 时的系统初始化开销。
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.prepare()
+        Task.detached(priority: .utility) {
+            let symbols = [
+                "hand.thumbsup",
+                "hand.thumbsdown",
+                "arrow.uturn.backward.circle",
+                "eye",
+                "eye.slash",
+                "book",
+                "doc.on.doc"
+            ]
+            for name in symbols {
+                _ = UIImage(systemName: name)
+            }
+        }
+    }
+}
+#endif

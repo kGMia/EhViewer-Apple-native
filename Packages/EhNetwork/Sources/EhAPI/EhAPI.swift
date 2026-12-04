@@ -34,10 +34,14 @@ public actor EhAPI {
     private let documentCache: URLCache
     private let imageResponseCache: URLCache
 
-    /// 最大重试次数 (超时/连接错误时自动重试)
-    private static let maxRetries = 1
+    /// 最大重试次数 (超时/连接错误/5xx 时自动退避重试)
+    private static let maxRetries = 2
+
+    /// 并发相同 GET 请求合并表，避免短时间内重复拉取同一 URL
+    private var inFlightGetRequests: [String: Task<(Data, URLResponse), Error>] = [:]
 
     private init() {
+        EhDNS.shared.syncSystemEncryptedDNS()
         let documentCache = URLCache(
             memoryCapacity: 8 * 1024 * 1024,
             diskCapacity: 64 * 1024 * 1024,
@@ -62,7 +66,7 @@ public actor EhAPI {
         config.timeoutIntervalForResource = 20
         config.httpCookieStorage = .shared
         config.urlCache = documentCache
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 8
         config.requestCachePolicy = .useProtocolCachePolicy
         config.allowsCellularAccess = true
         // 不使用 waitsForConnectivity — 立即尝试，快速失败后交由域名前置回退
@@ -74,7 +78,7 @@ public actor EhAPI {
         imgConfig.timeoutIntervalForResource = 20
         imgConfig.httpCookieStorage = .shared
         imgConfig.urlCache = imageResponseCache
-        imgConfig.httpMaximumConnectionsPerHost = 6
+        imgConfig.httpMaximumConnectionsPerHost = 8
         imgConfig.requestCachePolicy = .useProtocolCachePolicy
         imgConfig.allowsCellularAccess = true
         imageSession = URLSession(configuration: imgConfig, delegate: RedirectBlockDelegate(), delegateQueue: nil)
@@ -117,6 +121,36 @@ public actor EhAPI {
     /// 离线时回退到 URLCache 缓存数据 (避免已浏览内容在断网时不可用)
     /// 对应 Android: OkHttp 默认使用内置 DNS，iOS 需手动实现回退逻辑
     private func sanitizedData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let method = request.httpMethod?.uppercased() ?? "GET"
+        let coalesceKey: String?
+        if method == "GET",
+           request.cachePolicy != .reloadIgnoringLocalCacheData,
+           let urlString = request.url?.absoluteString {
+            coalesceKey = urlString
+        } else {
+            coalesceKey = nil
+        }
+
+        if let coalesceKey, let existing = inFlightGetRequests[coalesceKey] {
+            return try await existing.value
+        }
+
+        let task = Task<(Data, URLResponse), Error> {
+            try await self.performSanitizedData(for: request)
+        }
+        if let coalesceKey {
+            inFlightGetRequests[coalesceKey] = task
+        }
+        defer {
+            if let coalesceKey {
+                inFlightGetRequests.removeValue(forKey: coalesceKey)
+            }
+        }
+        return try await task.value
+    }
+
+    private func performSanitizedData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        EhDNS.shared.syncSystemEncryptedDNS()
         if let url = request.url {
             await EhCookieManager.shared.sanitizeCookiesForRequest(url: url)
         }
@@ -150,6 +184,7 @@ public actor EhAPI {
 
     /// 不跟随重定向的请求 (对应 Android OkHttpClient followRedirects=false)
     private func noRedirectData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        EhDNS.shared.syncSystemEncryptedDNS()
         if let url = request.url {
             await EhCookieManager.shared.sanitizeCookiesForRequest(url: url)
         }
@@ -274,7 +309,7 @@ public actor EhAPI {
         }
     }
 
-    private static let retryableStatusCodes: Set<Int> = [429, 502, 503, 504]
+    private static let retryableStatusCodes: Set<Int> = [408, 429, 500, 502, 503, 504]
 
     private static func retryDelay(attempt: Int, response: HTTPURLResponse?) -> Duration {
         if let value = response?.value(forHTTPHeaderField: "Retry-After"),
@@ -1281,7 +1316,9 @@ public actor EhAPI {
            httpResponse.value(forHTTPHeaderField: "Content-Length") == Self.sadPandaLength {
             // 自动清除失效的 igneous Cookie 并通知 UI (V-15)
             Task { await EhCookieManager.shared.clearIgneous() }
-            NotificationCenter.default.post(name: .ehSadPandaDetected, object: nil)
+            Task { @MainActor in
+                NotificationCenter.default.post(name: .ehSadPandaDetected, object: nil)
+            }
             throw EhError.sadPanda
         }
 
@@ -1299,7 +1336,9 @@ public actor EhAPI {
            body.isEmpty {
             // 自动清除失效的 igneous Cookie (V-15)
             Task { await EhCookieManager.shared.clearIgneous() }
-            NotificationCenter.default.post(name: .ehSadPandaDetected, object: nil)
+            Task { @MainActor in
+                NotificationCenter.default.post(name: .ehSadPandaDetected, object: nil)
+            }
             throw EhError.igneousWrong
         }
 

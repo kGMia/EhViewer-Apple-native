@@ -417,36 +417,134 @@ public final class AppSettings: @unchecked Sendable {
         }
     }
 
+    @ObservationIgnored
+    private var _blockedTagsCache: [String]?
+    @ObservationIgnored
+    private var _blockedTagsSetCache: Set<String>?
+
+    private func loadBlockedTagsIfNeeded() -> ([String], Set<String>) {
+        if let list = _blockedTagsCache, let set = _blockedTagsSetCache {
+            return (list, set)
+        }
+        let list = _defaults.stringArray(forKey: "blocked_gallery_tags") ?? []
+        let set = Set(list)
+        _blockedTagsCache = list
+        _blockedTagsSetCache = set
+        return (list, set)
+    }
+
+    @ObservationIgnored
+    public var blockedTagTombstones: [String: TimeInterval] {
+        get { readTimestampDictionary(forKey: "blocked_gallery_tags_tombstones") }
+        set { _defaults.set(newValue, forKey: "blocked_gallery_tags_tombstones") }
+    }
+
+    @ObservationIgnored
+    public var blockedTagAddedAt: [String: TimeInterval] {
+        get { readTimestampDictionary(forKey: "blocked_gallery_tags_added_at") }
+        set { _defaults.set(newValue, forKey: "blocked_gallery_tags_added_at") }
+    }
+
+    private func readTimestampDictionary(forKey key: String) -> [String: TimeInterval] {
+        guard let raw = _defaults.dictionary(forKey: key) else { return [:] }
+        var result: [String: TimeInterval] = [:]
+        result.reserveCapacity(raw.count)
+        for (tag, value) in raw {
+            if let ts = value as? TimeInterval {
+                result[tag] = ts
+            } else if let num = value as? NSNumber {
+                result[tag] = num.doubleValue
+            }
+        }
+        return result
+    }
+
     /// 用户从标签右键菜单加入的本地屏蔽列表。完整保存 namespace:tag，
     /// 供详情标签和带 simpleTags 的画廊列表即时过滤。
     public var blockedTags: [String] {
         get {
             access(keyPath: \.blockedTags)
-            return _defaults.stringArray(forKey: "blocked_gallery_tags") ?? []
+            return loadBlockedTagsIfNeeded().0
         }
         set {
+            let previous = loadBlockedTagsIfNeeded().0
             let normalized = Array(Set(newValue.map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }.filter { !$0.isEmpty })).sorted()
-            guard normalized != (_defaults.stringArray(forKey: "blocked_gallery_tags") ?? []) else { return }
+            guard normalized != previous else { return }
+
+            let previousSet = Set(previous)
+            let normalizedSet = Set(normalized)
+            let removed = previousSet.subtracting(normalizedSet)
+            let added = normalizedSet.subtracting(previousSet)
+            let now = Date().timeIntervalSince1970
+
             withMutation(keyPath: \.blockedTags) {
+                _blockedTagsCache = normalized
+                _blockedTagsSetCache = normalizedSet
                 _defaults.set(normalized, forKey: "blocked_gallery_tags")
+                if !removed.isEmpty || !added.isEmpty {
+                    var tombstones = blockedTagTombstones
+                    var addedAt = blockedTagAddedAt
+                    for tag in removed {
+                        tombstones[tag] = now
+                        addedAt.removeValue(forKey: tag)
+                    }
+                    for tag in added {
+                        tombstones.removeValue(forKey: tag)
+                        addedAt[tag] = now
+                    }
+                    blockedTagTombstones = tombstones
+                    blockedTagAddedAt = addedAt
+                }
             }
         }
     }
 
+    /// 由 iCloud 同步直接写入已合并的屏蔽标签与时间戳，避免覆盖远端墓碑时间。
+    public func applySyncedBlockedTags(
+        _ tags: [String],
+        tombstones: [String: TimeInterval],
+        addedAt: [String: TimeInterval]
+    ) {
+        let normalized = Array(Set(tags.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }.filter { !$0.isEmpty })).sorted()
+        let current = loadBlockedTagsIfNeeded().0
+        let needsTagMutation = normalized != current
+        if needsTagMutation {
+            withMutation(keyPath: \.blockedTags) {
+                _blockedTagsCache = normalized
+                _blockedTagsSetCache = Set(normalized)
+                _defaults.set(normalized, forKey: "blocked_gallery_tags")
+                blockedTagTombstones = tombstones
+                blockedTagAddedAt = addedAt
+            }
+        } else {
+            blockedTagTombstones = tombstones
+            blockedTagAddedAt = addedAt
+        }
+    }
+
     public func blockTag(_ tag: String) {
-        guard !blockedTags.contains(tag.lowercased()) else { return }
-        blockedTags.append(tag)
+        let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty, !loadBlockedTagsIfNeeded().1.contains(normalized) else { return }
+        var updated = loadBlockedTagsIfNeeded().0
+        updated.append(normalized)
+        blockedTags = updated
     }
 
     public func unblockTag(_ tag: String) {
-        let normalized = tag.lowercased()
-        blockedTags.removeAll { $0 == normalized }
+        let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard loadBlockedTagsIfNeeded().1.contains(normalized) else { return }
+        var updated = loadBlockedTagsIfNeeded().0
+        updated.removeAll { $0 == normalized }
+        blockedTags = updated
     }
 
     public func isTagBlocked(_ tag: String) -> Bool {
-        blockedTags.contains(tag.lowercased())
+        access(keyPath: \.blockedTags)
+        return loadBlockedTagsIfNeeded().1.contains(tag.lowercased())
     }
 
     public var excludedLanguages: String? {

@@ -105,6 +105,7 @@ struct MainTabView: View {
     @State private var toolbarVerticalEdge: HorizontalEdge?
     #else
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var macUsesCompactNavigation = false
     @State private var macLatestWindowWidth: CGFloat = 1200
     @State private var macResizeTransitionTask: Task<Void, Never>?
@@ -218,11 +219,11 @@ struct MainTabView: View {
             switch tab {
             case .favorites, .watchLater, .downloads, .history, .settings, .more:
                 return .more
-            case .search, .toplist:
+            case .search:
                 return .search
             case .subscription:
                 return .subscription
-            case .home, .popular:
+            case .home, .popular, .toplist:
                 return .home
             }
         }
@@ -368,23 +369,23 @@ struct MainTabView: View {
                 selectedGallery = restoredGallery
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AppNavigationRequest.notification)) { notification in
-            guard let rawValue = notification.object as? String,
-                  let section = EhViewerIntentSection(rawValue: rawValue)
-            else { return }
-            // 已运行时通知会先到；同时清掉用于冷启动兜底的待处理值。
-            _ = AppNavigationRequest.consumePending()
-            openIntentSection(section)
+        .onReceive(NotificationCenter.default.publisher(for: AppNavigationRequest.notification)) { _ in
+            handleExternalNavigationRequest {
+                guard let pendingSection = AppNavigationRequest.consumePending() else { return }
+                openIntentSection(pendingSection)
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AppNavigationRequest.searchNotification)) { notification in
-            guard let query = notification.object as? String else { return }
-            _ = AppNavigationRequest.consumePendingSearch()
-            openIntentSearch(query)
+        .onReceive(NotificationCenter.default.publisher(for: AppNavigationRequest.searchNotification)) { _ in
+            handleExternalNavigationRequest {
+                guard let pendingQuery = AppNavigationRequest.consumePendingSearch() else { return }
+                openIntentSearch(pendingQuery)
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AppNavigationRequest.readerNotification)) { notification in
-            guard let route = notification.object as? ReaderWindowRoute else { return }
-            _ = AppNavigationRequest.consumePendingReader()
-            openIntentReader(route)
+        .onReceive(NotificationCenter.default.publisher(for: AppNavigationRequest.readerNotification)) { _ in
+            handleExternalNavigationRequest {
+                guard let pendingRoute = AppNavigationRequest.consumePendingReader() else { return }
+                openIntentReader(pendingRoute)
+            }
         }
         .onChange(of: appState.pendingIncomingGallery) { _, gallery in
             guard let gallery else { return }
@@ -827,7 +828,9 @@ struct MainTabView: View {
             )
         } else if AppSettings.shared.wideScreenListMode == 0 {
             IOSAdaptiveFeedWorkspace(
+                containerSize: containerSize,
                 isActiveTab: selectedTab == tab,
+                usesNativeNavigationBar: true,
                 toolbarVerticalEdge: toolbarVerticalEdge,
                 selectedGallery: $selectedGallery,
                 onOpenTag: { tag in openDedicatedSearch(tag, advancedState: nil) },
@@ -911,6 +914,19 @@ struct MainTabView: View {
         }
     }
 
+    private func handleExternalNavigationRequest(_ action: @escaping @MainActor () -> Void) {
+        #if os(macOS)
+        if controlActiveState == .inactive && NSApp.keyWindow != nil {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(30))
+                action()
+            }
+            return
+        }
+        #endif
+        action()
+    }
+
     private func openIntentSection(_ section: EhViewerIntentSection) {
         let destination: Tab
         switch section {
@@ -924,7 +940,7 @@ struct MainTabView: View {
             #if os(macOS)
             destination = .toplist
             #else
-            destination = .search
+            destination = .home
             #endif
         #if os(macOS)
         case .popular: destination = .popular
@@ -952,7 +968,10 @@ struct MainTabView: View {
 
     @ViewBuilder
     private func persistentSearchView(selection: Binding<GalleryInfo?>) -> some View {
-        let searchView = GalleryListView(
+        let backAction: ContentRouteBackAction? = (searchReturnContext != nil || searchViewModel.canRestorePreviousDedicatedSearch)
+            ? ContentRouteBackAction(perform: returnFromDedicatedSearch)
+            : nil
+        GalleryListView(
             mode: .search(keyword: ""),
             selection: selection,
             persistentViewModel: searchViewModel,
@@ -960,21 +979,16 @@ struct MainTabView: View {
             searchFocusRequest: dedicatedSearchFocusRequest,
             searchNavigationResetRequest: dedicatedSearchNavigationResetRequest
         )
-            .accessibilityIdentifier("main.search")
-
-        if searchReturnContext != nil || searchViewModel.canRestorePreviousDedicatedSearch {
-            searchView.environment(
-                \.contentRouteBackAction,
-                ContentRouteBackAction(perform: returnFromDedicatedSearch)
-            )
-        } else {
-            searchView
-        }
+        .accessibilityIdentifier("main.search")
+        .environment(\.contentRouteBackAction, backAction)
     }
 
     @ViewBuilder
     private func persistentCompactSearchView() -> some View {
-        let searchView = GalleryListView(
+        let backAction: ContentRouteBackAction? = (searchReturnContext != nil || searchViewModel.canRestorePreviousDedicatedSearch)
+            ? ContentRouteBackAction(perform: returnFromDedicatedSearch)
+            : nil
+        GalleryListView(
             mode: .search(keyword: ""),
             compactSelection: compactSelectionBinding(for: .search),
             persistentViewModel: searchViewModel,
@@ -982,16 +996,8 @@ struct MainTabView: View {
             searchFocusRequest: dedicatedSearchFocusRequest,
             searchNavigationResetRequest: dedicatedSearchNavigationResetRequest
         )
-            .accessibilityIdentifier("main.search")
-
-        if searchReturnContext != nil || searchViewModel.canRestorePreviousDedicatedSearch {
-            searchView.environment(
-                \.contentRouteBackAction,
-                ContentRouteBackAction(perform: returnFromDedicatedSearch)
-            )
-        } else {
-            searchView
-        }
+        .accessibilityIdentifier("main.search")
+        .environment(\.contentRouteBackAction, backAction)
     }
 
     private func openDedicatedSearch(
@@ -1001,7 +1007,7 @@ struct MainTabView: View {
     ) {
         requestDedicatedSearchFocus(false)
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty || advancedState?.isEnabled == true else {
+        guard !query.isEmpty || advancedState?.hasActiveFilters == true else {
             withAnimation(.smooth(duration: 0.22)) {
                 selectedTab = .search
                 clearTransientNavigation()
@@ -1267,7 +1273,10 @@ struct MainTabView: View {
 private struct IOSAdaptiveFeedWorkspace<FeedContent: View>: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
+    /// 由外层已忽略软键盘安全区的容器传入，避免竖屏 iPad 弹出键盘时高度变矮被误判为横屏双栏。
+    let containerSize: CGSize
     let isActiveTab: Bool
+    var usesNativeNavigationBar: Bool = false
     let toolbarVerticalEdge: HorizontalEdge?
     @Binding var selectedGallery: GalleryInfo?
     let onOpenTag: (String) -> Void
@@ -1278,10 +1287,11 @@ private struct IOSAdaptiveFeedWorkspace<FeedContent: View>: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let showsTwoColumns = horizontalSizeClass == .regular && proxy.size.width >= 780 && proxy.size.width > proxy.size.height
+            let effectiveSize = containerSize.width > 0 && containerSize.height > 0 ? containerSize : proxy.size
+            let showsTwoColumns = horizontalSizeClass == .regular && effectiveSize.width >= 780 && effectiveSize.width > effectiveSize.height
             let placesFeedOnTrailing = showsTwoColumns
                 && toolbarVerticalEdge == .trailing
-                && proxy.size.width >= proxy.size.height
+                && effectiveSize.width >= effectiveSize.height
             let activeDivision: CGRect? = {
                 if #available(iOS 27.1, *),
                    let division = proxy.reservedRegions(kind: .division).first(where: {
@@ -1313,10 +1323,20 @@ private struct IOSAdaptiveFeedWorkspace<FeedContent: View>: View {
             let feedPane = NavigationStack(path: $compactDetailPath) {
                 feedContent()
                     .resetInnerEdgeSafeArea(feedInnerEdge)
-                    .toolbar(.hidden, for: .navigationBar)
+                    .toolbar(usesNativeNavigationBar ? .visible : .hidden, for: .navigationBar)
                     .navigationDestination(for: GalleryInfo.self) { gallery in
                         GalleryDetailView(gallery: gallery)
                             .id(gallery.gid)
+                            .environment(
+                                \.galleryDetailBackAction,
+                                (showsTwoColumns || usesNativeNavigationBar)
+                                    ? nil
+                                    : GalleryDetailBackAction {
+                                        if !compactDetailPath.isEmpty {
+                                            compactDetailPath.removeLast()
+                                        }
+                                    }
+                            )
                             .environment(\.tagNavigationAction, TagNavigationAction(navigate: onOpenTag))
                             .environment(\.uploaderSearchNavigationAction, UploaderSearchNavigationAction(navigate: onOpenUploader))
                     }
@@ -1391,7 +1411,14 @@ private struct IOSAdaptiveFeedWorkspace<FeedContent: View>: View {
                         selectedGallery = top
                     }
                 } else if !oldPath.isEmpty, selectedGallery != nil {
-                    selectedGallery = nil
+                    // 交互式侧滑返回提交时延迟一个主线程周期再清空外层 selection，
+                    // 避免手势落位瞬间触发外层重建并打断系统原生 pop 过渡动画。
+                    Task { @MainActor in
+                        await Task.yield()
+                        if compactDetailPath.isEmpty, selectedGallery != nil {
+                            selectedGallery = nil
+                        }
+                    }
                 }
             }
         }

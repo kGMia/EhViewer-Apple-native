@@ -48,10 +48,7 @@ struct WatchLaterView: View {
                 NavigationStack { content }
             }
         }
-        .task { await load() }
-        .onReceive(NotificationCenter.default.publisher(for: .watchLaterChanged)) { _ in
-            Task { await load() }
-        }
+        .task { await observeWatchLater() }
     }
 
     private var content: some View {
@@ -179,17 +176,19 @@ struct WatchLaterView: View {
         )
     }
 
-    private func load() async {
-        isLoading = true
+    private func observeWatchLater() async {
         do {
-            let loaded = try await Task.detached(priority: .userInitiated) {
-                try EhDatabase.shared.getAllWatchLater()
-            }.value
-            records = loaded
+            for try await updated in EhDatabase.shared.observeWatchLater() {
+                guard !Task.isCancelled else { break }
+                records = updated
+                isLoading = false
+            }
+        } catch is CancellationError {
+            // 视图离开时取消数据库监听
         } catch {
             errorMessage = error.localizedDescription
+            isLoading = false
         }
-        isLoading = false
     }
 
     private func remove(_ gid: Int64) {

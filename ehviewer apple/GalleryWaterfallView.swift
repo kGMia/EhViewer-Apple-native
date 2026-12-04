@@ -84,6 +84,7 @@ struct GalleryWaterfallView<ItemContent: View>: View {
     var layoutRevision: Int = 0
     var hasPreviousPage: Bool = false
     var scrollRetention: GalleryScrollRetention? = nil
+    var headerContent: AnyView? = nil
     let onRefresh: () async -> Void
     let onLoadMore: () async -> Void
     @ViewBuilder let itemContent: (GalleryInfo) -> ItemContent
@@ -137,6 +138,11 @@ struct GalleryWaterfallView<ItemContent: View>: View {
                             .accessibilityHidden(true)
                     }
 
+                    if let headerContent {
+                        headerContent
+                            .padding(.horizontal, -horizontalInset)
+                    }
+
                     if hasPreviousPage {
                         GalleryPreviousPageButton(isLoading: isLoading, action: onRefresh)
                     }
@@ -170,7 +176,7 @@ struct GalleryWaterfallView<ItemContent: View>: View {
                                         itemContent(gallery)
                                             .frame(width: columnWidth)
                                             .id(gallery.gid)
-                                            .modifier(GalleryScrollAnchorRow(retention: scrollRetention, id: gallery.gid))
+                                            .modifier(GalleryScrollAnchorRow(retention: scrollRetention, id: gallery.gid, isEnabled: hasPreviousPage))
                                     }
                                 }
                                 .scrollTargetLayout()
@@ -264,10 +270,14 @@ struct GalleryWaterfallCard: View {
     let isSelected: Bool
 
     @State private var isHovered = false
+    #if os(macOS)
+    @State private var hoverTask: Task<Void, Never>?
+    #endif
     @State private var loadedCoverSize: CGSize?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var coverAspectRatio: CGFloat {
-        let size = loadedCoverSize ?? thumbURL.flatMap { ThumbnailMemoryCache.shared.get($0)?.size }
+    private func coverAspectRatio(for url: URL?) -> CGFloat {
+        let size = loadedCoverSize ?? url.flatMap { ThumbnailMemoryCache.shared.get($0)?.size }
         if let size, size.width > 0, size.height > 0 {
             return size.width / size.height
         }
@@ -284,8 +294,15 @@ struct GalleryWaterfallCard: View {
     }
 
     var body: some View {
+        let resolvedThumbURL = thumbURL
+        let resolvedAspectRatio = coverAspectRatio(for: resolvedThumbURL)
+        let title = gallery.suitableTitle(preferJpn: showJpnTitle)
+        let actionService = GalleryActionService.shared
+        let isWatchLater = actionService.isInWatchLater(gid: gallery.gid)
+        let isFavorited = actionService.isFavorited(gallery)
+
         VStack(spacing: 6) {
-            waterfallCover
+            waterfallCover(url: resolvedThumbURL, aspectRatio: resolvedAspectRatio)
 
             HStack(spacing: 5) {
                 Circle()
@@ -300,7 +317,7 @@ struct GalleryWaterfallCard: View {
                         .accessibilityLabel("语言：\(gallery.simpleLanguage ?? "")")
                 }
 
-                if GalleryActionService.shared.isInWatchLater(gid: gallery.gid) {
+                if isWatchLater {
                     Image(systemName: "bookmark.fill")
                         .font(.caption2)
                         .foregroundStyle(.orange)
@@ -308,7 +325,7 @@ struct GalleryWaterfallCard: View {
                 }
 
                 HoverMarqueeTitle(
-                    title: gallery.suitableTitle(preferJpn: showJpnTitle),
+                    title: title,
                     isHovering: isHovered
                 )
                 .frame(maxWidth: .infinity)
@@ -341,28 +358,44 @@ struct GalleryWaterfallCard: View {
             }
         }
         #if os(macOS)
-        .scaleEffect(isHovered ? 1.018 : 1)
-        .offset(y: isHovered ? -3 : 0)
+        .scaleEffect(isHovered && !reduceMotion ? 1.018 : 1)
+        .offset(y: isHovered && !reduceMotion ? -2 : 0)
         .shadow(
-            color: .black.opacity(isHovered ? 0.2 : 0.05),
-            radius: isHovered ? 10 : 2,
-            y: isHovered ? 6 : 1
+            color: isHovered ? .black.opacity(0.18) : .clear,
+            radius: isHovered ? 6 : 0,
+            y: isHovered ? 4 : 0
         )
-        .animation(.snappy(duration: 0.2), value: isHovered)
-        .onHover { isHovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isHovered)
+        .onHover { hovering in
+            hoverTask?.cancel()
+            if hovering {
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    isHovered = true
+                }
+            } else if isHovered {
+                isHovered = false
+            }
+        }
+        .onDisappear {
+            hoverTask?.cancel()
+            hoverTask = nil
+            isHovered = false
+        }
         #else
         // Pointer hover and the system context-menu lift share the same card.
         .hoverEffect(.lift)
         .onHover { isHovered = $0 }
         #endif
         .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .help(gallery.suitableTitle(preferJpn: showJpnTitle))
+        .help(title)
         #if os(macOS)
         .overlay {
             NativeGalleryContextMenu(
-                isWatchLater: GalleryActionService.shared.isInWatchLater(gid: gallery.gid),
-                isFavorited: GalleryActionService.shared.isFavorited(gallery),
-                shareURL: URL(string: GalleryActionService.shared.galleryURL(
+                isWatchLater: isWatchLater,
+                isFavorited: isFavorited,
+                shareURL: URL(string: actionService.galleryURL(
                     gid: gallery.gid,
                     token: gallery.token
                 )),
@@ -385,10 +418,10 @@ struct GalleryWaterfallCard: View {
         #else
         .modifier(
             GalleryActionMenu(
-                title: gallery.suitableTitle(preferJpn: showJpnTitle),
-                isWatchLater: GalleryActionService.shared.isInWatchLater(gid: gallery.gid),
-                isFavorited: GalleryActionService.shared.isFavorited(gallery),
-                shareURL: URL(string: GalleryActionService.shared.galleryURL(
+                title: title,
+                isWatchLater: isWatchLater,
+                isFavorited: isFavorited,
+                shareURL: URL(string: actionService.galleryURL(
                     gid: gallery.gid,
                     token: gallery.token
                 )),
@@ -407,9 +440,9 @@ struct GalleryWaterfallCard: View {
                     GalleryActionService.shared.copyLink(gid: gallery.gid, token: gallery.token)
                 },
                 waterfallPreview: GalleryWaterfallPreview(
-                    title: gallery.suitableTitle(preferJpn: showJpnTitle),
-                    thumbnailURL: thumbURL,
-                    aspectRatio: coverAspectRatio
+                    title: title,
+                    thumbnailURL: resolvedThumbURL,
+                    aspectRatio: resolvedAspectRatio
                 )
             )
         )
@@ -419,14 +452,14 @@ struct GalleryWaterfallCard: View {
         }
     }
 
-    private var waterfallCover: some View {
+    private func waterfallCover(url: URL?, aspectRatio: CGFloat) -> some View {
         // Persisted dimensions reserve the right space. Legacy records lack
         // those dimensions, so adopt the decoded image ratio when available.
         // Fit the whole image even while a placeholder ratio is being corrected.
         Color(.secondarySystemBackground)
-            .aspectRatio(coverAspectRatio, contentMode: .fit)
+            .aspectRatio(aspectRatio, contentMode: .fit)
             .overlay {
-                CachedAsyncImage(url: thumbURL, showProgress: false, animatedContentMode: .fit, onImageSize: { size in
+                CachedAsyncImage(url: url, showProgress: false, animatedContentMode: .fit, onImageSize: { size in
                     guard size.width > 0, size.height > 0, loadedCoverSize != size else { return }
                     loadedCoverSize = size
                 }) { image in
@@ -437,7 +470,7 @@ struct GalleryWaterfallCard: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .onChange(of: thumbURL) { _, _ in loadedCoverSize = nil }
+            .onChange(of: url) { _, _ in loadedCoverSize = nil }
     }
 
     private func performFavoriteToggle(_ selectedGallery: GalleryInfo) {
@@ -508,13 +541,33 @@ struct GalleryWaterfallCard: View {
     }
 }
 
+/// 仅在悬停态挂载跑马灯测量容器；常规滚动态退化为纯原生单行 Text，
+/// 避免瀑布流每张卡片在滚动时持有 GeometryReader、离屏渐变遮罩与系统通知监听。
 private struct HoverMarqueeTitle: View {
     let title: String
     let isHovering: Bool
 
-    @State private var reducedResourceUsage = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = 16
+
+    var body: some View {
+        if isHovering && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+            ActiveMarqueeTitle(title: title, titleHeight: titleHeight)
+        } else {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: titleHeight, maxHeight: titleHeight, alignment: .leading)
+        }
+    }
+}
+
+private struct ActiveMarqueeTitle: View {
+    let title: String
+    let titleHeight: CGFloat
+
     @State private var textWidth: CGFloat = 0
     @State private var containerWidth: CGFloat = 0
     @State private var offset: CGFloat = 0
@@ -530,14 +583,11 @@ private struct HoverMarqueeTitle: View {
                     textProxy.size.width
                 } action: { width in
                     textWidth = width
-                    updateAnimation(containerWidth: proxy.size.width)
+                    containerWidth = proxy.size.width
+                    updateAnimation()
                 }
                 .offset(x: offset)
                 .frame(height: proxy.size.height, alignment: .leading)
-                .mask(alignment: .leading) {
-                    titleMask(isOverflowing: textWidth > proxy.size.width + 1)
-                        .frame(width: proxy.size.width)
-                }
                 .onAppear {
                     containerWidth = proxy.size.width
                     updateAnimation()
@@ -547,46 +597,20 @@ private struct HoverMarqueeTitle: View {
                     updateAnimation()
                 }
         }
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .frame(height: titleHeight)
-            .clipped()
-            .accessibilityLabel(title)
-            .observeReducedResourceUsage($reducedResourceUsage)
-            .onChange(of: isHovering) { _, _ in updateAnimation() }
-            .onChange(of: reduceMotion) { _, _ in updateAnimation() }
-            .onChange(of: reducedResourceUsage) { _, _ in updateAnimation() }
-            .onChange(of: title) { _, _ in
-                offset = 0
-                updateAnimation()
-            }
-    }
-
-    @ViewBuilder
-    private func titleMask(isOverflowing: Bool) -> some View {
-        if isOverflowing && !isHovering {
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.78),
-                    .init(color: .clear, location: 1)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        } else {
-            Rectangle().fill(.black)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .frame(height: titleHeight)
+        .clipped()
+        .accessibilityLabel(title)
+        .onChange(of: title) { _, _ in
+            offset = 0
+            updateAnimation()
         }
-    }
-
-    private func updateAnimation(containerWidth: CGFloat) {
-        self.containerWidth = containerWidth
-        updateAnimation()
     }
 
     private func updateAnimation() {
         let distance = max(textWidth - containerWidth, 0)
-        guard isHovering, !reduceMotion, !reducedResourceUsage, distance > 1 else {
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { offset = 0 }
+        guard distance > 1 else {
+            offset = 0
             return
         }
         withAnimation(.linear(duration: max(1.2, distance / 28)).delay(0.28)) {

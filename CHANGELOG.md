@@ -4,6 +4,12 @@
 
 ## [未发布]
 
+- 修复后台任务、后台会话及性能日志子系统标识硬编码问题，统一由当前 Bundle ID 动态生成；修正后台处理任务提前结束的问题，断点续传数据改存至系统缓存目录，并按待下载队列状态按需调度后台唤醒。
+- 加固 iCloud 云盘文件夹跨设备同步：新增 90 天自动修剪的删除墓碑机制（防止已删收藏、稍后再看、历史、快捷搜索与解封标签重新同步复活），支持真实阅读进度时间戳对比、云端 `.icloud` 占位文件等待下载保护、冲突版本合并及 `NSFilePresenter` 实时感知；双端目录选择统一为非阻塞 SwiftUI `fileImporter`。
+- 数据库升级为 GRDB `DatabasePool` 并发读写并暴露 `ValueObservation` 响应式异步流，驱动历史、稍后再看与菜单栏最近记录自动更新；标签翻译库 `EhTagDatabase` 迁移至磁盘 SQLite3 + FTS5 全文索引与热点缓存，大幅降低常驻内存并加速中英文联想。
+- 网络层接入 `Network.framework` 原生 `NWParameters.PrivacyContext` 加密 DNS（DoH），在不破坏 TLS 1.3 SNI 与 HTTP/2/3 的前提下解析域名；iOS 动图播放改用 ImageIO `CGAnimateImageDataWithBlock` 按需流式解码，补齐 GIF、APNG 与 WebP 逐帧可变延迟支持。
+- 深化原生交互与系统生态集成（保留隐藏导航栏设计）：返回按钮支持 RTL 镜像与触感反馈，边缘侧滑返回增加方向速度校验与代理恢复，阅读器支持跟手缩放圆角退出；锁屏与灵动岛 Live Activity 接入 `LiveActivityIntent` 原地暂停/继续；注册 `.cbz` 文档打开关联，支持已完成下载封面 `Transferable` 拖拽导出 ZIP、离线封面 Spotlight 索引、按需读取 `OSLogStore` 与 `MetricKit` 卡顿诊断，并在 CI 中补齐单元测试回归。
+
 - 审查上游至 `76c62c5`：iOS 18 降级及 AltStore 脚本修正不适用于本分支，无代码移植；维持 OS 27 部署要求。发行检查兼容 Xcode 生成的加密声明，CI 改为选择 Xcode 27。macOS 预览玻璃透明度联动问题按用户要求暂缓。
 
 - 预览翻页控件统一为纯 SwiftUI：展开滑块、收起页码及方向按钮使用相同的 regular 玻璃材质，恢复页码胶囊的玻璃过渡。移除上一轮 AppKit 背景桥接，去除玻璃按钮样式的重复内边距；macOS 控件高度为 32 pt，移动端保留 44 pt。

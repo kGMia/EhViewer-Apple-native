@@ -106,14 +106,20 @@ struct FavoritesView: View {
                         .zIndex(10)
                 }
                 .navigationTitle("收藏")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .searchable(
+                    text: $searchText,
+                    prompt: AppLocalization.localized(selectedSlot == -2 ? "搜索本地收藏" : "搜索收藏")
+                )
+                .toolbar { favoritesToolbar }
                 .onChange(of: searchText) { _, _ in
                     if selectedSlot == -2 || selectedSlot == -1 { loadLocalFavorites() }
                     if selectedSlot != -2 { loadIndexedFavorites() }
                 }
             } else if isPushed {
                 standaloneFavoritesContent
-            } else if usesMetadataIndex {
-                indexedFavoritesContent(topInset: floatingHeaderInset)
             } else {
                 NavigationStack {
                     standaloneFavoritesContent
@@ -155,6 +161,8 @@ struct FavoritesView: View {
             } else if selectedSlot == -1 {
                 // "全部": 合并本地收藏 + 在线收藏
                 allFavoritesContent(embedded: false)
+            } else if usesMetadataIndex {
+                indexedFavoritesContent(topInset: floatingHeaderInset)
             } else {
                 GalleryListView(
                     mode: .favorites(slot: selectedSlot),
@@ -172,45 +180,29 @@ struct FavoritesView: View {
         .navigationTitle("收藏")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .searchableWhen(
-            !isPushed,
+        #endif
+        .searchable(
             text: $searchText,
             prompt: AppLocalization.localized(selectedSlot == -2 ? "搜索本地收藏" : "搜索收藏")
         )
-        #endif
         .onChange(of: searchText) { _, _ in
             if selectedSlot == -2 || selectedSlot == -1 { loadLocalFavorites() }
             if selectedSlot != -2 { loadIndexedFavorites() }
         }
-        #if os(iOS)
-        .toolbar {
-            // 本地收藏批量操作工具栏 (对齐 Android FavoritesScene FAB)
-            if !isPushed,
-               (selectedSlot == -2 || selectedSlot == -1),
-               !localFavorites.isEmpty {
-                ToolbarItem(placement: .automatic) {
-                    localBatchToolbar
-                }
-            }
-        }
-        #endif
+        .toolbar { favoritesToolbar }
     }
 
-    private var favoritesSearchBar: some View {
-        ContentColumnSearchBar(
-            text: $searchText,
-            prompt: AppLocalization.localized(selectedSlot == -2 ? "搜索本地收藏" : "搜索收藏"),
-            isFloating: true
-        ) {
+    /// 收藏页原生工具栏：将视图切换、全局排序/离线索引、跳页与本地批量操作统一收敛至系统导航栏。
+    @ToolbarContentBuilder
+    private var favoritesToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
             Button { toggleDisplayMode() } label: {
-                Image(systemName: AppSettings.shared.listMode == .list ? "rectangle.grid.2x2" : "list.bullet")
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
+                Label(
+                    AppLocalization.localized(AppSettings.shared.listMode == .list ? "切换到瀑布流" : "切换到列表"),
+                    systemImage: AppSettings.shared.listMode == .list ? "rectangle.grid.2x2" : "list.bullet"
+                )
             }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .circle)
             .help(AppLocalization.localized(AppSettings.shared.listMode == .list ? "切换到瀑布流" : "切换到列表"))
-            .accessibilityLabel(AppLocalization.localized(AppSettings.shared.listMode == .list ? "切换到瀑布流" : "切换到列表"))
 
             if selectedSlot != -2 {
                 Menu {
@@ -232,17 +224,10 @@ struct FavoritesView: View {
                         showGalleryUpdates = true
                     }
                 } label: {
-                    Image(systemName: "arrow.up.arrow.down.circle")
-                        .frame(width: 40, height: 40)
-                        .contentShape(Circle())
+                    Label("排序与索引", systemImage: "arrow.up.arrow.down.circle")
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
                 .help("全局排序：\(metadataSort.title)")
-            }
 
-            if selectedSlot != -2 {
                 Menu {
                     Button {
                         pageNumberInput = ""
@@ -256,21 +241,13 @@ struct FavoritesView: View {
                         Label("最后一页", systemImage: "arrow.right.to.line")
                     }
                 } label: {
-                    Image(systemName: "arrow.left.arrow.right")
-                        .frame(width: 40, height: 40)
-                        .contentShape(Circle())
+                    Label("跳页", systemImage: "arrow.left.arrow.right")
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
                 .help("跳页")
             }
 
             if (selectedSlot == -2 || selectedSlot == -1) && !localFavorites.isEmpty {
                 localBatchToolbar
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
-                    .glassEffect(.regular.interactive(), in: .circle)
             }
         }
     }
@@ -341,22 +318,11 @@ struct FavoritesView: View {
     }
 
     private var favoritesFloatingHeader: some View {
-        VStack(spacing: 0) {
-            #if os(macOS)
-            favoritesSearchBar
-            #else
-            if isEmbedded || isPushed { favoritesSearchBar }
-            #endif
-            slotPicker
-        }
+        slotPicker
     }
 
     private var floatingHeaderInset: CGFloat {
-        #if os(macOS)
-        104
-        #else
-        (isEmbedded || isPushed) ? 104 : 44
-        #endif
+        48
     }
 
     // MARK: - 本地收藏批量操作工具栏 (对齐 Android FavoritesScene FAB)

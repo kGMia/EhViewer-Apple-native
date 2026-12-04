@@ -10,6 +10,7 @@ import EhModels
 import EhAPI
 import EhSettings
 #if os(iOS)
+import Photos
 import UIKit
 #else
 import AppKit
@@ -564,9 +565,13 @@ struct PreviewItem: Identifiable {
 // MARK: - Pointer Hover
 
 struct PreviewHoverLiftModifier: ViewModifier {
+    #if os(macOS)
     @State private var isHovering = false
+    @State private var hoverTask: Task<Void, Never>?
+    #endif
 
     func body(content: Content) -> some View {
+        #if os(macOS)
         content
             .scaleEffect(isHovering ? 1.035 : 1)
             .offset(y: isHovering ? -4 : 0)
@@ -577,11 +582,27 @@ struct PreviewHoverLiftModifier: ViewModifier {
             )
             .zIndex(isHovering ? 1 : 0)
             .animation(.smooth(duration: 0.18), value: isHovering)
-            #if os(macOS)
-            .onHover { isHovering = $0 }
-            #else
+            .onHover { hovering in
+                hoverTask?.cancel()
+                if hovering {
+                    hoverTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(120))
+                        guard !Task.isCancelled else { return }
+                        isHovering = true
+                    }
+                } else if isHovering {
+                    isHovering = false
+                }
+            }
+            .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
+                isHovering = false
+            }
+        #else
+        content
             .hoverEffect(.lift)
-            #endif
+        #endif
     }
 }
 
@@ -705,8 +726,10 @@ private struct PreviewOriginalImageActionsModifier: ViewModifier {
             do {
                 let data = try await loadOriginalData()
                 #if os(iOS)
-                guard let image = UIImage(data: data) else { throw URLError(.cannotDecodeContentData) }
-                UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+                try await PHPhotoLibrary.shared().performChanges {
+                    let request = PHAssetCreationRequest.forAsset()
+                    request.addResource(with: .photo, data: data, options: nil)
+                }
                 Haptics.success()
                 #else
                 let fileExtension = Self.fileExtension(for: data)

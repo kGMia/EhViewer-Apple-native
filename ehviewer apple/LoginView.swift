@@ -75,7 +75,7 @@ struct LoginView: View {
                             }
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .adaptiveGlassButton(prominent: true)
                         .controlSize(.large)
                         .disabled(username.isEmpty || password.isEmpty || isLoading)
                     }
@@ -89,12 +89,12 @@ struct LoginView: View {
                         Button("网页登录") {
                             showWebViewLogin = true
                         }
-                        .buttonStyle(.bordered)
+                        .adaptiveGlassButton()
 
                         Button("Cookie 登录") {
                             showCookieLogin = true
                         }
-                        .buttonStyle(.bordered)
+                        .adaptiveGlassButton()
 
                         Button("跳过登录 (仅 E-Hentai)") {
                             // 游客模式: 强制使用 E-Hentai 站点，不能访问 ExHentai
@@ -235,7 +235,7 @@ struct WebViewLoginView: View {
                             isLoading = true
                             reloadID += 1
                         }
-                        .buttonStyle(.borderedProminent)
+                        .adaptiveGlassButton(prominent: true)
                     }
                     .padding(32)
                 }

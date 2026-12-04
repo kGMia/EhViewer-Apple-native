@@ -25,8 +25,12 @@ class GalleryListViewModel {
     var isLoading = false
     var errorMessage: String?
     var searchText = ""
-    /// Native scroll views update this anchor as the visible result changes. Keeping it in
-    /// the persistent Search model restores the user's position after switching sections.
+    /// 已提交并正在展示结果的搜索关键词；与草稿态 searchText 分离，避免点击取消搜索清空输入框时导致结果标题消失。
+    var submittedSearchQuery = ""
+    /// Native scroll views update this anchor as the visible result changes.
+    /// Marked @ObservationIgnored so normal scrolling never invalidates
+    /// GalleryListView or GalleryWaterfallView on every row boundary.
+    @ObservationIgnored
     var scrollPosition: Int64?
     private var pagination = GalleryPaginationState()
     var hasMore: Bool { pagination.hasMore }
@@ -112,8 +116,14 @@ class GalleryListViewModel {
             let keyword = extracted.keyword
             // 中文/子串候选可能线性扫描整个标签库。放到 utility 任务，避免
             // 它与键盘、搜索面板或页面切换动画争用主线程。
+            let excludedNS = AppSettings.shared.excludedTagNamespaces
             let results = await Task.detached(priority: .utility) {
-                EhTagDatabase.shared.suggest(keyword, limit: 8)
+                let raw = EhTagDatabase.shared.suggest(keyword, limit: excludedNS == 0 ? 8 : 24)
+                guard excludedNS != 0 else { return raw }
+                let filtered = raw.filter { item in
+                    !GalleryFilterPreferences.isTagInExcludedNamespace(item.english, mask: excludedNS)
+                }
+                return Array(filtered.prefix(8))
             }.value
             guard !Task.isCancelled else { return }
             suggestions = results
@@ -144,6 +154,10 @@ class GalleryListViewModel {
     private var currentPageTo: Int = -1
     private var currentCategory: Int = 0
     private var currentSearchMode: SearchMode = .normal
+    /// 首页与订阅信息流的轻量筛选参数（语言、类型、最低评分）
+    var feedFilterLanguageTag: String? = nil
+    var feedFilterCategories: Int? = nil
+    var feedFilterMinRating: Int = 0
     @ObservationIgnored
     private var persistsDedicatedSearchSession = false
     @ObservationIgnored
@@ -181,7 +195,8 @@ class GalleryListViewModel {
     /// Save the currently visible Search page before following a metadata link.
     /// Consecutive requests for the same query do not create duplicate levels.
     func pushDedicatedSearchStateIfNeeded(replacingWith rawQuery: String) {
-        let currentKeyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentKeyword = (submittedSearchQuery.isEmpty ? searchText : submittedSearchQuery)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let nextKeyword = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !currentKeyword.isEmpty,
               currentKeyword.localizedCaseInsensitiveCompare(nextKeyword) != .orderedSame
@@ -270,7 +285,8 @@ class GalleryListViewModel {
 
     private func persistDedicatedSearchSession() {
         guard persistsDedicatedSearchSession else { return }
-        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyword = (submittedSearchQuery.isEmpty ? searchText : submittedSearchQuery)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else {
             UserDefaults.standard.removeObject(forKey: Self.dedicatedSearchSessionKey)
             return
@@ -298,6 +314,7 @@ class GalleryListViewModel {
     ) {
         guard let keyword = session.search.keyword else { return }
         searchText = keyword
+        submittedSearchQuery = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         galleries = session.galleries
         scrollPosition = session.scrollPosition
         currentMode = .search(keyword: keyword)
@@ -314,10 +331,16 @@ class GalleryListViewModel {
         }
 
         currentMode = mode
-        if case .home = mode {
-            currentCategory = AppSettings.shared.defaultCategories
-        } else if case .subscription = mode {
-            currentCategory = AppSettings.shared.defaultCategories
+        switch mode {
+        case .home, .subscription:
+            currentCategory = resolvedFeedCategory
+        case .search(let kw), .tag(let kw):
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                submittedSearchQuery = trimmed
+            }
+        default:
+            break
         }
 
         // 先查缓存 (空结果不视为有效缓存 — 可能是之前网络失败)
@@ -383,9 +406,11 @@ class GalleryListViewModel {
 
     func search() {
         imageSearchURL = nil
-        guard !searchText.isEmpty else { return }
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return }
+        submittedSearchQuery = keyword
         scrollPosition = nil
-        addSearchToHistory(searchText)
+        addSearchToHistory(keyword)
         galleries = []
         isLoading = true
         errorMessage = nil
@@ -398,7 +423,6 @@ class GalleryListViewModel {
         currentCategory = AppSettings.shared.defaultCategories
         currentSearchMode = .normal
 
-        let keyword = searchText
         startReplacingRequest {
             await self.fetchPage(mode: .search(keyword: keyword), page: 0)
         }
@@ -413,6 +437,7 @@ class GalleryListViewModel {
         requestTask?.cancel()
         searchRestorationTask?.cancel()
         searchText = ""
+        submittedSearchQuery = ""
         galleries = []
         suggestions = []
         isLoading = false
@@ -430,16 +455,22 @@ class GalleryListViewModel {
     func searchWithAdvanced(_ state: AdvancedSearchState) {
         imageSearchURL = nil
         scrollPosition = nil
-        if !searchText.isEmpty { addSearchToHistory(searchText) }
+        let trimmedInput = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveKeyword = trimmedInput.isEmpty ? submittedSearchQuery : trimmedInput
+        submittedSearchQuery = effectiveKeyword
+        if !effectiveKeyword.isEmpty { addSearchToHistory(effectiveKeyword) }
         currentAdvanceSearch = state.advanceSearchValue
         currentMinRating = state.minRatingValue
         currentPageFrom = state.pageFromValue
         currentPageTo = state.pageToValue
-        currentCategory = state.categoryValue
+        let defaultCats = AppSettings.shared.defaultCategories
+        currentCategory = state.categoryValue > 0
+            ? state.categoryValue
+            : (defaultCats == EhCategory.all.rawValue ? 0 : defaultCats)
         currentSearchMode = state.searchMode
 
         // 没有关键字时，按分类过滤首页 (对齐 Android: 无关键字也能按分类搜索)
-        if searchText.isEmpty {
+        if effectiveKeyword.isEmpty {
             galleries = []
             isLoading = true
             errorMessage = nil
@@ -454,9 +485,8 @@ class GalleryListViewModel {
         isLoading = true
         errorMessage = nil
         pagination.reset()
-        let keyword = searchText
         startReplacingRequest {
-            await self.fetchPage(mode: .search(keyword: keyword), page: 0)
+            await self.fetchPage(mode: .search(keyword: effectiveKeyword), page: 0)
         }
         scheduleDedicatedSearchPersistence()
     }
@@ -507,11 +537,12 @@ class GalleryListViewModel {
     }
 
     func currentQuickSearchRecord() -> QuickSearchRecord {
+        let trimmedInput = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         var record = QuickSearchRecord(
             name: nil,
             mode: currentSearchMode.listMode,
             category: currentCategory,
-            keyword: searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            keyword: trimmedInput.isEmpty ? submittedSearchQuery : trimmedInput
         )
         record.advanceSearch = currentAdvanceSearch
         record.minRating = currentMinRating
@@ -524,6 +555,7 @@ class GalleryListViewModel {
         imageSearchURL = nil
         guard let keyword = search.keyword, !keyword.isEmpty else { return }
         searchText = keyword
+        submittedSearchQuery = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         galleries = []
         isLoading = true
         errorMessage = nil
@@ -1103,6 +1135,7 @@ class GalleryListViewModel {
         cancelRequests()
         imageSearchURL = url
         searchText = AppLocalization.localized("以图搜图")
+        submittedSearchQuery = ""
         galleries = []
         scrollPosition = nil
         pagination.reset()
@@ -1192,13 +1225,23 @@ class GalleryListViewModel {
                 var builder = ListUrlBuilder()
                 builder.mode = .normal
                 builder.pageIndex = page
-                builder.category = currentCategory
+                builder.category = resolvedFeedCategory
+                builder.keyword = feedFilterLanguageTag
+                if feedFilterMinRating >= 2 {
+                    builder.advanceSearch = ListUrlBuilder.AdvanceSearch.default.rawValue
+                    builder.minRating = feedFilterMinRating
+                }
                 urlString = builder.build(site: site)
             case .subscription:
                 var builder = ListUrlBuilder()
                 builder.mode = .subscription
                 builder.pageIndex = page
-                builder.category = currentCategory
+                builder.category = resolvedFeedCategory
+                builder.keyword = feedFilterLanguageTag
+                if feedFilterMinRating >= 2 {
+                    builder.advanceSearch = ListUrlBuilder.AdvanceSearch.default.rawValue
+                    builder.minRating = feedFilterMinRating
+                }
                 urlString = builder.build(site: site)
             case .popular:
                 urlString = EhURL.popularUrl(for: site)
@@ -1335,24 +1378,111 @@ class GalleryListViewModel {
         return result
     }
 
+    private var resolvedFeedCategory: Int {
+        let raw = feedFilterCategories ?? AppSettings.shared.defaultCategories
+        return raw == EhCategory.all.rawValue ? 0 : raw
+    }
+
+    func applyFeedFilter(languageTag: String?, categories: Int?, minRating: Int, mode: GalleryListView.ListMode) {
+        feedFilterLanguageTag = languageTag
+        feedFilterCategories = categories
+        feedFilterMinRating = minRating
+        scrollPosition = nil
+        refresh(mode: mode)
+    }
+
     /// 生成缓存 key
     private func resolvedCacheKey(for mode: GalleryListView.ListMode, page: Int) -> String {
         if let imageSearchURL { return "image:\(imageSearchURL.absoluteString):\(page)" }
-        return Self.cacheKey(for: mode, page: page)
-    }
-
-    private static func cacheKey(for mode: GalleryListView.ListMode, page: Int) -> String {
         let site = AppSettings.shared.gallerySite.rawValue
         switch mode {
-        case .home: return "\(site):home:\(page)"
-        case .subscription: return "\(site):subscription:\(page)"
-        case .popular: return "\(site):popular:\(page)"
-        case .search(let kw): return "\(site):search:\(kw):\(page)"
-        case .tag(let kw): return "\(site):tag:\(kw):\(page)"
-        case .favorites(let slot): return "\(site):fav:\(slot):\(page)"
+        case .home:
+            return "\(site):home:\(resolvedFeedCategory):\(feedFilterLanguageTag ?? ""):\(feedFilterMinRating):\(page)"
+        case .subscription:
+            return "\(site):subscription:\(resolvedFeedCategory):\(feedFilterLanguageTag ?? ""):\(feedFilterMinRating):\(page)"
+        case .popular:
+            return "\(site):popular:\(page)"
+        case .search(let kw):
+            return "\(site):search:\(kw):\(currentCategory):\(currentAdvanceSearch):\(currentMinRating):\(page)"
+        case .tag(let kw):
+            return "\(site):tag:\(kw):\(page)"
+        case .favorites(let slot):
+            return "\(site):fav:\(slot):\(page)"
         }
     }
 
+}
+
+/// 统一解析设置页「搜索过滤」中的排除标签命名空间与排除语言规则。
+enum GalleryFilterPreferences {
+    private nonisolated static let namespaceBitMap: [(bit: Int, name: String)] = [
+        (1, "reclass"), (2, "language"), (4, "parody"), (8, "character"),
+        (16, "group"), (32, "artist"), (64, "male"), (128, "female"),
+        (256, "mixed"), (512, "cosplayer"), (1024, "other"), (2048, "temp"),
+    ]
+
+    private nonisolated static let excludedLanguageEntries: [(tag: String, code: String?)] = [
+        ("japanese", "JA"), ("english", "EN"), ("chinese", "ZH"), ("dutch", "NL"),
+        ("french", "FR"), ("german", "DE"), ("hungarian", "HU"), ("italian", "IT"),
+        ("korean", "KO"), ("polish", "PL"), ("portuguese", "PT"), ("russian", "RU"),
+        ("spanish", "ES"), ("thai", "TH"), ("vietnamese", "VI"), ("n/a", nil), ("other", nil),
+    ]
+
+    nonisolated static func isTagInExcludedNamespace(_ tag: String, mask: Int) -> Bool {
+        guard mask != 0 else { return false }
+        let parts = tag.split(separator: ":", maxSplits: 1)
+        guard parts.count == 2 else { return false }
+        let ns = parts[0].lowercased()
+        for entry in namespaceBitMap where (mask & entry.bit) != 0 {
+            if ns == entry.name { return true }
+        }
+        return false
+    }
+
+    nonisolated static func filteringExcludedNamespaces(from tags: [String], mask: Int) -> [String] {
+        guard mask != 0 else { return tags }
+        return tags.filter { !isTagInExcludedNamespace($0, mask: mask) }
+    }
+
+    nonisolated static func isGalleryExcludedByLanguage(_ gallery: GalleryInfo, excludedLanguagesRaw: String?) -> Bool {
+        guard let raw = excludedLanguagesRaw, let mask = Int(raw), mask != 0 else { return false }
+        return isGalleryExcludedByLanguage(gallery, mask: mask)
+    }
+
+    nonisolated static func isGalleryExcludedByLanguage(_ gallery: GalleryInfo, mask: Int) -> Bool {
+        guard mask != 0 else { return false }
+        let simpleLang = gallery.simpleLanguage?.uppercased()
+
+        if let simpleLang {
+            for (index, entry) in excludedLanguageEntries.enumerated() where (mask & (1 << index)) != 0 {
+                if let code = entry.code, simpleLang == code {
+                    return true
+                }
+            }
+        }
+
+        guard let rawTags = gallery.simpleTags, !rawTags.isEmpty else { return false }
+        var hasExplicitLanguageTag = false
+        for rawTag in rawTags {
+            let tag = rawTag.lowercased()
+            guard tag.hasPrefix("language:") else { continue }
+            if tag != "language:translated" && tag != "language:rewrite" {
+                hasExplicitLanguageTag = true
+            }
+            for (index, entry) in excludedLanguageEntries.enumerated() where (mask & (1 << index)) != 0 {
+                if tag == "language:\(entry.tag)" {
+                    return true
+                }
+                if entry.tag == "n/a" && tag == "language:speechless" {
+                    return true
+                }
+            }
+        }
+        if (mask & 1) != 0 && !hasExplicitLanguageTag && simpleLang == nil {
+            return true
+        }
+        return false
+    }
 }
 
 #if os(iOS)

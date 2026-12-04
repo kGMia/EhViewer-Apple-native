@@ -53,7 +53,11 @@ struct GalleryRow: View {
     let isSelected: Bool
 
     @Environment(\.responsiveLayout) private var layout
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(macOS)
     @State private var isCoverHovered = false
+    @State private var coverHoverTask: Task<Void, Never>?
+    #endif
     @State private var favoritePickerGallery: GalleryInfo?
 
     private var usesTabletContentMargins: Bool {
@@ -83,27 +87,50 @@ struct GalleryRow: View {
     }
 
     var body: some View {
+        let resolvedThumbURL = thumbURL
+        let title = gallery.suitableTitle(preferJpn: showJpnTitle)
+        let authors = gallery.authorNames
+        let actionService = GalleryActionService.shared
+        let isWatchLater = actionService.isInWatchLater(gid: gallery.gid)
+        let isFavorited = actionService.isFavorited(gallery)
+
         HStack(alignment: .top, spacing: 12) {
             // 缩略图 (对齐 Android @id/thumb) - 使用响应式尺寸
             #if os(macOS)
-            galleryCover
-                .scaleEffect(isCoverHovered ? 1.065 : 1)
+            galleryCover(url: resolvedThumbURL)
+                .scaleEffect(isCoverHovered && !reduceMotion ? 1.055 : 1)
                 .shadow(
-                    color: .black.opacity(isCoverHovered ? 0.28 : 0.08),
-                    radius: isCoverHovered ? 10 : 2,
-                    y: isCoverHovered ? 6 : 1
+                    color: isCoverHovered ? .black.opacity(0.22) : .clear,
+                    radius: isCoverHovered ? 6 : 0,
+                    y: isCoverHovered ? 4 : 0
                 )
                 .zIndex(isCoverHovered ? 2 : 0)
-                .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isCoverHovered)
-                .onHover { isCoverHovered = $0 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isCoverHovered)
+                .onHover { hovering in
+                    coverHoverTask?.cancel()
+                    if hovering {
+                        coverHoverTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(120))
+                            guard !Task.isCancelled else { return }
+                            isCoverHovered = true
+                        }
+                    } else if isCoverHovered {
+                        isCoverHovered = false
+                    }
+                }
+                .onDisappear {
+                    coverHoverTask?.cancel()
+                    coverHoverTask = nil
+                    isCoverHovered = false
+                }
             #else
-            galleryCover
+            galleryCover(url: resolvedThumbURL)
             #endif
 
             // 信息区 (对齐 Android RelativeLayout 右侧元素)
             VStack(alignment: .leading, spacing: 0) {
                 // 标题 (对齐 Android @id/title: alignParentTop, toRightOf thumb)
-                Text(gallery.suitableTitle(preferJpn: showJpnTitle))
+                Text(title)
                     .font(.subheadline)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -114,8 +141,8 @@ struct GalleryRow: View {
                         Label(uploader, systemImage: "person")
                             .lineLimit(1)
                     }
-                    if !gallery.authorNames.isEmpty {
-                        Label(gallery.authorNames.joined(separator: "、"), systemImage: "paintbrush")
+                    if !authors.isEmpty {
+                        Label(authors.joined(separator: "、"), systemImage: "paintbrush")
                             .lineLimit(1)
                     }
                 }
@@ -136,13 +163,13 @@ struct GalleryRow: View {
 
                     // 右侧图标 (对齐 Android LinearLayout: downloaded, favourited, simple_language, pages)
                     HStack(spacing: 6) {
-                        if GalleryActionService.shared.isInWatchLater(gid: gallery.gid) {
+                        if isWatchLater {
                             Image(systemName: "bookmark.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                                 .accessibilityLabel("已加入稍后再看")
                         }
-                        if GalleryActionService.shared.isFavorited(gallery) {
+                        if isFavorited {
                             Image(systemName: "heart.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.red)
@@ -170,7 +197,7 @@ struct GalleryRow: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(gallery.category.color)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
 
                     Spacer(minLength: 4)
 
@@ -212,9 +239,9 @@ struct GalleryRow: View {
         // through to the SwiftUI content below it.
         .overlay {
             NativeGalleryContextMenu(
-                isWatchLater: GalleryActionService.shared.isInWatchLater(gid: gallery.gid),
-                isFavorited: GalleryActionService.shared.isFavorited(gallery),
-                shareURL: URL(string: GalleryActionService.shared.galleryURL(
+                isWatchLater: isWatchLater,
+                isFavorited: isFavorited,
+                shareURL: URL(string: actionService.galleryURL(
                     gid: gallery.gid,
                     token: gallery.token
                 )),
@@ -237,10 +264,10 @@ struct GalleryRow: View {
         #else
         .modifier(
             GalleryActionMenu(
-                title: gallery.suitableTitle(preferJpn: showJpnTitle),
-                isWatchLater: GalleryActionService.shared.isInWatchLater(gid: gallery.gid),
-                isFavorited: GalleryActionService.shared.isFavorited(gallery),
-                shareURL: URL(string: GalleryActionService.shared.galleryURL(
+                title: title,
+                isWatchLater: isWatchLater,
+                isFavorited: isFavorited,
+                shareURL: URL(string: actionService.galleryURL(
                     gid: gallery.gid,
                     token: gallery.token
                 )),
@@ -259,8 +286,8 @@ struct GalleryRow: View {
                     GalleryActionService.shared.copyLink(gid: gallery.gid, token: gallery.token)
                 },
                 listPreview: GalleryListPreview(
-                    title: gallery.suitableTitle(preferJpn: showJpnTitle),
-                    thumbnailURL: thumbURL,
+                    title: title,
+                    thumbnailURL: resolvedThumbURL,
                     uploader: gallery.uploader,
                     category: gallery.category.name,
                     pages: showPages ? gallery.pages : nil
@@ -315,9 +342,10 @@ struct GalleryRow: View {
         }
     }
 
-    private var galleryCover: some View {
+    private func galleryCover(url: URL?) -> some View {
         CachedAsyncImage(
-            url: thumbURL
+            url: url,
+            showProgress: false
         ) { image in
             image
                 .resizable()
@@ -326,7 +354,7 @@ struct GalleryRow: View {
             Color(.secondarySystemBackground)
         }
         .frame(width: layout.galleryThumbnailSize.width, height: layout.galleryThumbnailSize.height)
-        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func localizedLanguageName(_ code: String) -> String {

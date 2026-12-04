@@ -7,6 +7,8 @@
 
 #if os(iOS)
 import UIKit
+import os
+import EhDownload
 import EhSettings
 
 class AppDelegate: NSObject, UIApplicationDelegate {
@@ -31,8 +33,28 @@ class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
-        // 调度后台下载任务
-        BackgroundDownloadManager.shared.scheduleBackgroundDownload()
+        // 仅在队列存在待处理任务时调度后台下载，避免空队列唤醒设备
+        let taskBox = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+        let endTask: @MainActor () -> Void = {
+            let id = taskBox.withLock { current -> UIBackgroundTaskIdentifier in
+                let previous = current
+                current = .invalid
+                return previous
+            }
+            if id != .invalid {
+                application.endBackgroundTask(id)
+            }
+        }
+        let bgTaskID = application.beginBackgroundTask(withName: "ScheduleBackgroundDownload") {
+            Task { @MainActor in endTask() }
+        }
+        taskBox.withLock { $0 = bgTaskID }
+
+        Task { @MainActor in
+            defer { endTask() }
+            guard await DownloadManager.shared.hasPendingWork() else { return }
+            await BackgroundDownloadManager.shared.scheduleBackgroundDownloadIfNeeded()
+        }
     }
 
     /// 屏幕旋转控制 (对齐 Android Settings.KEY_SCREEN_ROTATION)

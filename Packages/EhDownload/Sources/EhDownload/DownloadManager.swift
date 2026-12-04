@@ -359,6 +359,26 @@ public actor DownloadManager {
         }
     }
 
+    private var hasActiveOrWaitingWork: Bool {
+        activeTask != nil || downloadQueue.contains(where: {
+            $0.state == Self.stateWait || $0.state == Self.stateDownload
+        })
+    }
+
+    /// 检查当前是否有正在执行或等待中的下载任务
+    public func hasPendingWork() async -> Bool {
+        await ensureInitialQueueLoaded()
+        return hasActiveOrWaitingWork
+    }
+
+    /// 轮询等待后台下载队列完成；若任务被取消则立即返回
+    public func waitForBackgroundCompletion() async {
+        while !Task.isCancelled {
+            guard hasActiveOrWaitingWork else { break }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+    }
+
     // MARK: - 队列处理
 
     private func processQueue() {

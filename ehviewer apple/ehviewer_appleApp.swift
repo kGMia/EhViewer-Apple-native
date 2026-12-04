@@ -336,6 +336,7 @@ final class ApplicationBootstrap {
             }.value
             await downloadManager.setListener(DownloadNotificationBridge.shared)
             await GalleryActionService.shared.reloadWatchLaterState()
+            ICloudSyncManager.shared.start()
 
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled else { return }

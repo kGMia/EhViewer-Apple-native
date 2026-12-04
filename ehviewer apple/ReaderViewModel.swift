@@ -2,8 +2,7 @@
 //  ReaderViewModel.swift
 //  ehviewer apple
 //
-//  阅读器 ViewModel — 管理页面加载、双页逻辑、预加载策略、内存优化
-//  从 ImageReaderView.swift 分离，对齐 Android GalleryActivity ViewModel
+//  阅读器 ViewModel — 管理页面加载、自适应双页排版、模糊缩略图占位、预加载策略与网络优化
 //
 
 import SwiftUI
@@ -11,6 +10,8 @@ import EhModels
 import EhSpider
 import EhSettings
 import EhDownload
+import EhAPI
+import EhParser
 import CoreImage
 import Network
 
@@ -97,13 +98,28 @@ enum StartPosition: Int, CaseIterable {
     }
 }
 
-// MARK: - Page Spread (双页模式数据模型)
+// MARK: - Page Spread (自适应双页模式数据模型)
 
-/// 一个"展页"— 单页或双页并排
+enum SpreadLayout: Int, Equatable, Hashable, Sendable {
+    /// 左右并排（宽屏/横屏下两张竖图）
+    case horizontal = 0
+    /// 上下排列（竖屏或窄于 2:3 窗口下两张宽图）
+    case vertical = 1
+}
+
+/// 一个"展页"— 单页、左右双页或上下双页
 struct PageSpread: Identifiable, Equatable {
     let id: Int
     let primaryPage: Int
     let secondaryPage: Int?
+    let layout: SpreadLayout
+
+    init(id: Int, primaryPage: Int, secondaryPage: Int?, layout: SpreadLayout = .horizontal) {
+        self.id = id
+        self.primaryPage = primaryPage
+        self.secondaryPage = secondaryPage
+        self.layout = layout
+    }
 
     var pages: [Int] {
         if let s = secondaryPage { return [primaryPage, s] } else { return [primaryPage] }
@@ -158,6 +174,7 @@ enum ReaderPrefetchPlanner {
 private struct SpreadImageCacheKey: Hashable {
     let spreadID: Int
     let direction: Int
+    let layout: SpreadLayout
 }
 
 // MARK: - ReaderViewModel
@@ -173,21 +190,70 @@ class ReaderViewModel {
     var gid: Int64 = 0
     var token: String = ""
     var isDownloaded: Bool = false
-    /// Perf P0-1: scrollPosition 绑定用 Optional Int (ScrollView 要求 Binding<Int?>)
     var lazyCurrentPage: Int? = 0
-    /// Perf P0-2: 垂直滚动模式页码追踪 (scrollPosition 绑定)
     var verticalScrollPage: Int? = 0
 
-    // MARK: - Double Page
+    // MARK: - Double Page & Adaptive Layout
 
-    /// 是否启用双页模式 (screenWidth > 600pt)
+    /// 是否启用双页模式（含横屏左右双页与竖屏/窄窗宽图上下双页）
     var isDoublePageEnabled: Bool = false
+    /// 双页策略：true = 自适应双页（宽图竖屏/窄窗上下排列、横屏单页），false = 传统并排双页
+    var adaptiveDoublePage: Bool = true
     /// 双页模式下是否让封面（第 1 页）独占一个跨页，默认开启。
     var firstPageStandalone: Bool = true
-    /// 页面展页列表 (单页模式下每个 spread 只有一页)
+    /// 当前阅读视口尺寸（用于判断横/竖屏与 2:3 窄窗阈值）
+    var viewportSize: CGSize = .zero
+    /// 已知页面宽高比（width / height），来源于预览图尺寸或已解码图片
+    var pageAspectRatios: [Int: CGFloat] = [:]
+    /// 页面展页列表
     var spreads: [PageSpread] = []
-    /// 当前展页索引 (Perf P0-1: Optional for scrollPosition binding)
+    /// 当前展页索引
     var currentSpreadIndex: Int? = 0
+
+    /// 宽大于高图片的判定阈值（略大于 1.0 避免近正方形图被误判）
+    static let landscapeAspectRatioThreshold: CGFloat = 1.05
+    /// 窄窗判定阈值：宽高比小于 2:3
+    static let narrowWindowAspectRatioThreshold: CGFloat = 2.0 / 3.0
+
+    /// 当前是否处于装置竖直（iOS/iPadOS 竖屏）或窗口窄于 2:3
+    var isNarrowOrPortraitViewport: Bool {
+        guard viewportSize.width > 0, viewportSize.height > 0 else { return false }
+        let ratio = viewportSize.width / viewportSize.height
+        #if os(iOS)
+        return viewportSize.height > viewportSize.width || ratio < Self.narrowWindowAspectRatioThreshold
+        #else
+        return ratio < Self.narrowWindowAspectRatioThreshold
+        #endif
+    }
+
+    /// 当前是否处于适合左右双页的水平/宽屏视口
+    var isWideHorizontalViewport: Bool {
+        guard viewportSize.width >= 660 else { return false }
+        guard viewportSize.height > 0 else { return true }
+        #if os(macOS)
+        return (viewportSize.width / viewportSize.height) >= Self.narrowWindowAspectRatioThreshold
+        #else
+        return viewportSize.width >= viewportSize.height * 0.85
+        #endif
+    }
+
+    func knownAspectRatio(for page: Int) -> CGFloat? {
+        if let ratio = pageAspectRatios[page], ratio > 0 {
+            return ratio
+        }
+        if let loaded = image(at: page), loaded.size.height > 0 {
+            return loaded.size.width / loaded.size.height
+        }
+        if let thumb = previewThumbnails[page], thumb.size.height > 0 {
+            return thumb.size.width / thumb.size.height
+        }
+        return nil
+    }
+
+    func isLandscapePage(_ page: Int) -> Bool {
+        guard let ratio = knownAspectRatio(for: page) else { return false }
+        return ratio > Self.landscapeAspectRatioThreshold
+    }
 
     // MARK: - Image Loading
 
@@ -196,6 +262,8 @@ class ReaderViewModel {
     var pagesUsingOriginalImage: Set<Int> = []
     /// 已解码的图片 (Observable 层，触发 SwiftUI 刷新)
     var cachedImages: [Int: PlatformImage] = [:]
+    /// 已缓存的预览缩略图（用于加载时的模糊背景）
+    var previewThumbnails: [Int: PlatformImage] = [:]
     var errorPages: Set<Int> = []
     var errorMessages: [Int: String] = [:]
     var retryingPages: [Int: Int] = [:]
@@ -204,20 +272,21 @@ class ReaderViewModel {
 
     // MARK: - Visual
 
-    /// 每页的主色调 (用于模糊背景填充)
     var dominantColors: [Int: Color] = [:]
-    /// 预览图只用于首帧的快速估色；完整页解码后会覆盖它。
     private var previewSeededDominantPages: Set<Int> = []
     private var fullColorPagesInFlight: Set<Int> = []
-    /// 双页合成图只在源图片发生变化时生成一次，避免 SwiftUI body 刷新时
-    /// 在主线程反复执行大图拼接。
     private var spreadImageCache: [SpreadImageCacheKey: PlatformImage] = [:]
+    private var spreadThumbnailCache: [SpreadImageCacheKey: PlatformImage] = [:]
+    private var previewSet: PreviewSet?
+    private var thumbnailLookupInFlight: Set<Int> = []
 
-    // MARK: - Private
+    // MARK: - Private (Networking & Coalescing)
 
     private var pTokens: [Int: String] = [:]
-    private var showKeys: [Int: String] = [:]
-    private var loadingPages: [Int: UUID] = [:]
+    private var showKey: String?
+    private var skipHathKeys: [Int: String] = [:]
+    private var inFlightPageTasks: [Int: Task<Void, Never>] = [:]
+    private var inFlightDetailPages: [Int: Task<Void, Error>] = [:]
     private var galleryGeneration = UUID()
     private var downloadDir: URL?
     private var imageLoadTasks: [Int: InFlightImageLoad] = [:]
@@ -228,8 +297,6 @@ class ReaderViewModel {
     private var networkIsExpensive = false
     private var networkIsConstrained = false
     #if os(iOS)
-    /// NotificationCenter invokes the handler on the main queue; unsafe
-    /// nonisolated storage is limited to deinit so Swift 6 can unregister it.
     @ObservationIgnored
     nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     #endif
@@ -292,78 +359,62 @@ class ReaderViewModel {
         #endif
     }
 
-    /// Keep downloaded files and originals separate from the site's scaled image.
     private func cacheKey(for page: Int) -> NSString {
         let source = pagesUsingOriginalImage.contains(page) ? "original" : (isDownloaded ? "local" : "scaled")
         return "\(gid):\(page):\(source)" as NSString
     }
 
-    /// Returns a decoded page from either the observable working set or the
-    /// shared memory cache. Pages evicted from `cachedImages` remain immediately
-    /// displayable when the reader moves back to them, avoiding a false loading
-    /// state while `downloadImageData` promotes the same object again.
     func image(at page: Int) -> PlatformImage? {
         cachedImages[page] ?? Self.imageCache.object(forKey: cacheKey(for: page))
     }
 
-    /// 最大解码像素尺寸 (屏幕长边 × 3 倍，限制超大图解码内存)
-    /// 15000×20000 的长条漫会被降采样到合理尺寸，避免 OOM
     private static let maxDecodePixelSize: CGFloat = {
         #if os(iOS)
-        // iOS 26+ 废弃 UIScreen.main，通过 connectedScenes 获取屏幕信息
         let screenMax: CGFloat
         if let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first {
             let screen = scene.screen
             screenMax = max(screen.bounds.width, screen.bounds.height) * screen.scale
         } else {
-            // App 未完全初始化时的保守默认值 (iPhone Pro Max @3x)
             screenMax = 2868
         }
         #else
         let screenMax = max(NSScreen.main?.frame.width ?? 2560, NSScreen.main?.frame.height ?? 1440) * (NSScreen.main?.backingScaleFactor ?? 2)
         #endif
-        return max(screenMax * 3, 4096) // 至少 4096px，最大约 3× 屏幕
+        return max(screenMax * 3, 4096)
     }()
 
-    /// NSCache 后端: 根据设备物理内存动态调整
-    /// 审计修复 M-1: iPhone SE (3GB) → 80MB; iPhone 15 Pro (6GB) → 200MB; Mac → 400MB
-    /// cost 使用解码后像素字节数而非压缩数据大小
     private static let imageCache: NSCache<NSString, PlatformImage> = {
         let cache = NSCache<NSString, PlatformImage>()
-        let physicalMemory = ProcessInfo.processInfo.physicalMemory // bytes
+        let physicalMemory = ProcessInfo.processInfo.physicalMemory
         let memoryGB = Double(physicalMemory) / (1024 * 1024 * 1024)
-        
+
         let cacheLimitMB: Int
         if memoryGB < 4 {
-            cacheLimitMB = 80   // iPhone SE, 低端设备
+            cacheLimitMB = 80
         } else if memoryGB < 6 {
-            cacheLimitMB = 150  // iPhone 15 等中端
+            cacheLimitMB = 150
         } else if memoryGB < 8 {
-            cacheLimitMB = 250  // iPhone 15 Pro, iPad
+            cacheLimitMB = 250
         } else {
-            cacheLimitMB = 400  // Mac, 高端 iPad
+            cacheLimitMB = 400
         }
-        
+
         cache.totalCostLimit = cacheLimitMB * 1024 * 1024
-        cache.countLimit = min(40, cacheLimitMB / 5) // 每张约 5MB 估算
+        cache.countLimit = min(40, cacheLimitMB / 5)
         return cache
     }()
 
-    /// 供设置页统一释放阅读器解码缓存。当前阅读页持有的可见图片仍会正常显示，
-    /// 后续页面会按需重新从磁盘或网络加载。
     static func clearDecodedImageCache() {
         imageCache.removeAllObjects()
     }
 
-    /// 降采样解码: 用 ImageIO 在解码阶段限制像素尺寸，而非先全量解码再缩放
-    /// 一张 15000×20000 JPEG 全量解码 = 1.2GB; 降采样到 4096px 宽 ≈ 40MB
     nonisolated private static func downsampledImage(
         data: Data,
         maxPixelSize: CGFloat
     ) -> PlatformImage? {
         let options: [CFString: Any] = [
-            kCGImageSourceShouldCache: false  // 不缓存原始数据
+            kCGImageSourceShouldCache: false
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else { return nil }
 
@@ -378,39 +429,18 @@ class ReaderViewModel {
             return animated
         }
 
-        // 获取原图尺寸
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let pixelWidth = properties[kCGImagePropertyPixelWidth] as? CGFloat,
               let pixelHeight = properties[kCGImagePropertyPixelHeight] as? CGFloat else {
-            // 无法读取尺寸，退回普通解码但仍有 NSCache 保护
             return PlatformImage(data: data)
         }
 
         let maxDimension = max(pixelWidth, pixelHeight)
-
-        // 如果图片在安全范围内，直接解码
-        if maxDimension <= maxPixelSize {
-            let thumbOpts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxDimension,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
-                return PlatformImage(data: data)
-            }
-            #if os(iOS)
-            return UIImage(cgImage: cgImage)
-            #else
-            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            #endif
-        }
-
-        // 超大图: 降采样到 maxDecodePixelSize
+        let targetMax = min(maxDimension, maxPixelSize)
         let thumbOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceThumbnailMaxPixelSize: targetMax,
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
@@ -423,7 +453,6 @@ class ReaderViewModel {
         #endif
     }
 
-    /// 计算解码后图片的实际像素内存占用 (bytes)
     nonisolated private static func decodedCost(of image: PlatformImage) -> Int {
         #if os(iOS)
         if let frames = image.images, !frames.isEmpty {
@@ -433,11 +462,9 @@ class ReaderViewModel {
                 }
             }
         }
-        guard let cg = image.cgImage else { return 1024 * 1024 } // 1MB fallback
+        guard let cg = image.cgImage else { return 1024 * 1024 }
         return cg.bytesPerRow * cg.height
         #else
-        // tiffRepresentation 会重新编码整张图片，并可能在主线程造成明显停顿。
-        // 下载管线生成的 NSImage 已由 CGImage 支撑，直接读取像素布局即可。
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return 1024 * 1024
         }
@@ -445,14 +472,16 @@ class ReaderViewModel {
         #endif
     }
 
-    /// 共享 URLSession (保持 cookies)
+    /// 共享 URLSession：提高并发连接复用与合理超时
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.httpCookieStorage = .shared
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 90
         config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 8
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         return URLSession(configuration: config)
     }()
 
@@ -463,83 +492,245 @@ class ReaderViewModel {
     private static let pagesPattern = try! NSRegularExpression(
         pattern: #"(\d+)\s*pages?"#, options: .caseInsensitive
     )
-    private static let imgSrcPattern = try! NSRegularExpression(
-        pattern: #"id="img"\s+src="([^"]+)""#
-    )
-    private static let showKeyPattern = try! NSRegularExpression(
-        pattern: #"var showkey\s*=\s*"([^"]+)""#
-    )
 
-    private static let originalImagePattern = try! NSRegularExpression(
-        pattern: #"<a[^>]+href="([^"]+)"[^>]*>\s*Download original"#,
-        options: .caseInsensitive
-    )
+    // MARK: - Cached Blurred Thumbnail Support
 
-    // MARK: - Double Page Logic
+    func configurePreviewSet(_ previewSet: PreviewSet?) {
+        self.previewSet = previewSet
+        guard let previewSet else { return }
+        extractPTokens(from: previewSet)
+        seedAspectRatios(from: previewSet)
+    }
 
-    /// 根据屏幕尺寸更新双页模式 — 仅横屏 + 宽度 > 700pt 时启用
-    /// 修复: iPad 竖屏不再触发双页模式
-    func updateLayout(screenWidth: CGFloat, screenHeight: CGFloat) {
-        let shouldDouble = screenWidth > screenHeight && screenWidth > 700
-        guard shouldDouble != isDoublePageEnabled else { return }
+    private func seedAspectRatios(from previewSet: PreviewSet) {
+        switch previewSet {
+        case .normal(let items):
+            for item in items where item.clipWidth > 0 && item.clipHeight > 0 {
+                let ratio = CGFloat(item.clipWidth) / CGFloat(item.clipHeight)
+                if pageAspectRatios[item.position] == nil {
+                    pageAspectRatios[item.position] = ratio
+                }
+            }
+        case .large(let items):
+            for item in items {
+                guard pageAspectRatios[item.position] == nil,
+                      let url = URL(string: item.imageUrl),
+                      let cached = ThumbnailMemoryCache.shared.get(url),
+                      cached.size.height > 0 else { continue }
+                pageAspectRatios[item.position] = cached.size.width / cached.size.height
+            }
+        }
+    }
+
+    private func previewDescriptor(for page: Int) -> (url: URL, crop: CGRect?)? {
+        guard let previewSet else { return nil }
+        switch previewSet {
+        case .normal(let previews):
+            guard let preview = previews.first(where: { $0.position == page }),
+                  let url = URL(string: preview.imageUrl) else { return nil }
+            let crop: CGRect? = preview.clipWidth > 0 && preview.clipHeight > 0
+                ? CGRect(
+                    x: preview.offsetX,
+                    y: preview.offsetY,
+                    width: preview.clipWidth,
+                    height: preview.clipHeight
+                )
+                : nil
+            return (url, crop)
+        case .large(let previews):
+            guard let preview = previews.first(where: { $0.position == page }),
+                  let url = URL(string: preview.imageUrl) else { return nil }
+            return (url, nil)
+        }
+    }
+
+    /// 同步获取已存在的缓存缩略图（零网络请求）
+    func cachedThumbnail(for page: Int) -> PlatformImage? {
+        if let cached = previewThumbnails[page] {
+            return cached
+        }
+        guard let descriptor = previewDescriptor(for: page),
+              let memImage = ThumbnailMemoryCache.shared.get(descriptor.url) else {
+            return nil
+        }
+        if let crop = descriptor.crop {
+            guard let cg = Self.cgImage(from: memImage) else { return nil }
+            let cropped = Self.croppedPreviewImage(cg, crop: crop)
+            let img = Self.platformImage(from: cropped)
+            previewThumbnails[page] = img
+            if dominantColors[page] == nil {
+                seedDominantColor(from: cropped, crop: nil, page: page)
+            }
+            return img
+        }
+        previewThumbnails[page] = memImage
+        if dominantColors[page] == nil, let cg = Self.cgImage(from: memImage) {
+            seedDominantColor(from: cg, crop: nil, page: page)
+        }
+        return memImage
+    }
+
+    /// 异步从本机 URLCache 磁盘缓存读取已存在的缩略图（绝不发起额外网络请求）
+    func prepareCachedThumbnail(for page: Int) {
+        guard previewThumbnails[page] == nil,
+              !thumbnailLookupInFlight.contains(page),
+              let descriptor = previewDescriptor(for: page) else { return }
+
+        if cachedThumbnail(for: page) != nil { return }
+
+        var request = URLRequest(url: descriptor.url, cachePolicy: .returnCacheDataDontLoad)
+        request.setValue(GalleryActionService.siteBaseURL, forHTTPHeaderField: "Referer")
+        guard let data = URLCache.shared.cachedResponse(for: request)?.data else { return }
+
+        let crop = descriptor.crop
+        let generation = galleryGeneration
+        thumbnailLookupInFlight.insert(page)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, options),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                await self?.finishThumbnailLookup(page: page, generation: generation, image: nil)
+                return
+            }
+            let finalCG = Self.croppedPreviewImage(cgImage, crop: crop)
+            let image = Self.platformImage(from: finalCG)
+            await self?.finishThumbnailLookup(page: page, generation: generation, image: image)
+        }
+    }
+
+    private func finishThumbnailLookup(page: Int, generation: UUID, image: PlatformImage?) {
+        thumbnailLookupInFlight.remove(page)
+        guard generation == galleryGeneration, let image else { return }
+        previewThumbnails[page] = image
+        if image.size.height > 0, pageAspectRatios[page] == nil {
+            recordPageAspectRatio(image.size.width / image.size.height, for: page)
+        }
+        if dominantColors[page] == nil, let cg = Self.cgImage(from: image) {
+            seedDominantColor(from: cg, crop: nil, page: page)
+        }
+    }
+
+    nonisolated private static func platformImage(from cgImage: CGImage) -> PlatformImage {
+        #if os(iOS)
+        UIImage(cgImage: cgImage)
+        #else
+        NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        #endif
+    }
+
+    // MARK: - Adaptive Double Page Logic
+
+    private func recordPageAspectRatio(_ ratio: CGFloat, for page: Int) {
+        guard ratio > 0 else { return }
+        let wasLandscape = isLandscapePage(page)
+        pageAspectRatios[page] = ratio
+        let isNowLandscape = isLandscapePage(page)
+        guard isDoublePageEnabled, wasLandscape != isNowLandscape else { return }
         let anchoredPage = currentPage
-        isDoublePageEnabled = shouldDouble
         computeSpreads()
-        // 旋转会在单页 ID 与 spread ID 之间切换；用逻辑页一次性校准
-        // 所有原生 scrollPosition，防止旧 spread 索引越界或反写首页。
         synchronizePagePosition(anchoredPage)
     }
 
-    /// Resizing can re-anchor a spread without changing the logical page.
-    /// Adapted from upstream 65002be; preserve its secondary page as well.
+    func updateLayout(screenWidth: CGFloat, screenHeight: CGFloat) {
+        viewportSize = CGSize(width: screenWidth, height: screenHeight)
+        let shouldDouble = isWideHorizontalViewport || isNarrowOrPortraitViewport
+        let anchoredPage = currentPage
+        isDoublePageEnabled = shouldDouble
+        computeSpreads()
+        synchronizePagePosition(anchoredPage)
+    }
+
     func pageTurnTarget(forSpreadID id: Int?) -> Int? {
         guard let id, spreads.indices.contains(id) else { return nil }
         let spread = spreads[id]
         return spread.pages.contains(currentPage) ? nil : spread.primaryPage
     }
 
-    /// 计算 spreads 数组。可让封面(page 0)独占，或从第一页开始两两配对。
+    /// 计算自适应展页：
+    /// - 宽图（宽 > 高）：
+    ///   - 装置竖直或窗口窄于 2:3 时：连续两张宽图上下排列（.vertical）以充分利用纵向空间；
+    ///   - 装置水平 / 宽屏窗口时：单张宽图独占整页，避免被左右挤压；
+    /// - 普通竖图：
+    ///   - 水平 / 宽屏窗口时：两两左右并排（.horizontal）；
+    ///   - 竖屏 / 窄窗时：单页展示。
     func computeSpreads() {
         guard totalPages > 0 else { spreads = []; return }
 
         spreadImageCache.removeAll(keepingCapacity: true)
+        spreadThumbnailCache.removeAll(keepingCapacity: true)
 
         if !isDoublePageEnabled {
             spreads = (0..<totalPages).map {
-                PageSpread(id: $0, primaryPage: $0, secondaryPage: nil)
+                PageSpread(id: $0, primaryPage: $0, secondaryPage: nil, layout: .horizontal)
             }
             return
         }
 
+        let narrowOrPortrait = isNarrowOrPortraitViewport
+        let wideHorizontal = isWideHorizontalViewport
+
         var result: [PageSpread] = []
         var i = 0
         var spreadIdx = 0
+
         if firstPageStandalone {
-            result.append(PageSpread(id: spreadIdx, primaryPage: 0, secondaryPage: nil))
+            result.append(PageSpread(id: spreadIdx, primaryPage: 0, secondaryPage: nil, layout: .horizontal))
             i = 1
             spreadIdx += 1
         }
+
         while i < totalPages {
-            if i + 1 < totalPages {
-                result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: i + 1))
-                i += 2
+            if !adaptiveDoublePage {
+                // 传统并排双页：宽屏下始终按顺序左右两两并排，不区分横竖图
+                if wideHorizontal, i + 1 < totalPages {
+                    result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: i + 1, layout: .horizontal))
+                    i += 2
+                } else {
+                    result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: nil, layout: .horizontal))
+                    i += 1
+                }
+                spreadIdx += 1
+                continue
+            }
+
+            let currentIsLandscape = isLandscapePage(i)
+
+            if narrowOrPortrait {
+                // 竖屏或窗口窄于 2:3：两张宽图上下排列，其余单页显示
+                if currentIsLandscape, i + 1 < totalPages, isLandscapePage(i + 1) {
+                    result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: i + 1, layout: .vertical))
+                    i += 2
+                } else {
+                    result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: nil, layout: .horizontal))
+                    i += 1
+                }
+            } else if wideHorizontal {
+                // 水平/宽屏：宽图独占单页，两张非宽图左右并排
+                if currentIsLandscape {
+                    result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: nil, layout: .horizontal))
+                    i += 1
+                } else if i + 1 < totalPages, !isLandscapePage(i + 1) {
+                    result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: i + 1, layout: .horizontal))
+                    i += 2
+                } else {
+                    result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: nil, layout: .horizontal))
+                    i += 1
+                }
             } else {
-                result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: nil))
+                result.append(PageSpread(id: spreadIdx, primaryPage: i, secondaryPage: nil, layout: .horizontal))
                 i += 1
             }
             spreadIdx += 1
         }
+
         spreads = result
     }
 
-    /// 根据 currentPage 同步 currentSpreadIndex
     func syncSpreadIndex() {
         currentSpreadIndex = spreadIndex(for: currentPage)
     }
 
-    /// 同步阅读器的逻辑页码与三个原生滚动位置。
-    /// `ScrollView.scrollPosition` 若仍停留在 0，会在首帧布局时把首页
-    /// 反写到 currentPage，造成进度正确而画面显示首页。
     func synchronizePagePosition(_ page: Int) {
         let target = min(max(0, page), max(0, totalPages - 1))
         currentPage = target
@@ -548,37 +739,85 @@ class ReaderViewModel {
         currentSpreadIndex = spreadIndex(for: target)
     }
 
-    /// 查找某页所在的 spread 索引
     func spreadIndex(for page: Int) -> Int {
         spreads.firstIndex(where: { $0.pages.contains(page) }) ?? 0
     }
 
-    /// 获取某 spread 的主页码
     func pageForSpread(_ idx: Int) -> Int {
         guard idx >= 0 && idx < spreads.count else { return 0 }
         return spreads[idx].primaryPage
     }
 
-    // MARK: - Composite Image (双页合成)
+    // MARK: - Composite Image (横向/纵向双页合成)
 
-    /// 将一个 spread 的两页合成为一张图片
     func spreadImage(at index: Int, direction: ReadingDirection) -> PlatformImage? {
         guard index >= 0 && index < spreads.count else { return nil }
         let spread = spreads[index]
 
-        guard let primary = image(at: spread.primaryPage) else { return nil }
-        guard let secPage = spread.secondaryPage,
-              let secondary = image(at: secPage) else {
-            return primary
+        guard let secPage = spread.secondaryPage else {
+            return image(at: spread.primaryPage)
+        }
+        // 双页展页仅在两张正图均已就绪且完成合成时才返回合成图，
+        // 避免单侧正图先加载完成时顶替掉整个双页分栏与另一侧的模糊预览图。
+        guard image(at: spread.primaryPage) != nil,
+              image(at: secPage) != nil else {
+            return nil
         }
 
-        let key = SpreadImageCacheKey(spreadID: spread.id, direction: direction.rawValue)
-        _ = secondary // 两页均已就绪后才允许命中合成缓存。
+        let key = SpreadImageCacheKey(spreadID: spread.id, direction: direction.rawValue, layout: spread.layout)
         return spreadImageCache[key]
     }
 
-    /// 在后台生成双页合成图。AppKit/UIKit 图片只在 MainActor 上提取 CGImage，
-    /// 实际像素绘制由 Core Graphics 在 detached task 中完成。
+    /// 为双页展页生成等高/等宽对齐的缩略图合成预览（供 macOS 翻页滑动层在正图未就绪时同时展示两页模糊图）。
+    func spreadThumbnailImage(at index: Int, direction: ReadingDirection) -> PlatformImage? {
+        guard index >= 0 && index < spreads.count else { return nil }
+        let spread = spreads[index]
+        guard let secPage = spread.secondaryPage else {
+            return cachedThumbnail(for: spread.primaryPage)
+        }
+
+        let key = SpreadImageCacheKey(spreadID: spread.id, direction: direction.rawValue, layout: spread.layout)
+        if let cached = spreadThumbnailCache[key] {
+            return cached
+        }
+
+        let primaryThumb = cachedThumbnail(for: spread.primaryPage) ?? image(at: spread.primaryPage)
+        let secondaryThumb = cachedThumbnail(for: secPage) ?? image(at: secPage)
+
+        guard let pImg = primaryThumb, let sImg = secondaryThumb else {
+            return primaryThumb ?? secondaryThumb
+        }
+
+        let (first, second): (PlatformImage, PlatformImage)
+        if spread.layout == .vertical {
+            first = pImg
+            second = sImg
+        } else if direction == .rightToLeft {
+            first = sImg
+            second = pImg
+        } else {
+            first = pImg
+            second = sImg
+        }
+
+        guard let firstCG = Self.cgImage(from: first),
+              let secondCG = Self.cgImage(from: second) else {
+            return primaryThumb ?? secondaryThumb
+        }
+
+        let compositedCG: CGImage?
+        switch spread.layout {
+        case .horizontal:
+            compositedCG = Self.compositeHorizontalCGImages(left: firstCG, right: secondCG, maxDimension: 1024)
+        case .vertical:
+            compositedCG = Self.compositeVerticalCGImages(top: firstCG, bottom: secondCG, maxDimension: 1024)
+        }
+        guard let compositedCG else { return primaryThumb ?? secondaryThumb }
+        let result = Self.platformImage(from: compositedCG)
+        spreadThumbnailCache[key] = result
+        return result
+    }
+
     func prepareSpreadImage(at index: Int, direction: ReadingDirection) async {
         guard index >= 0 && index < spreads.count else { return }
         let spread = spreads[index]
@@ -586,68 +825,74 @@ class ReaderViewModel {
               let primary = image(at: spread.primaryPage),
               let secondary = image(at: secondaryPage) else { return }
 
-        let key = SpreadImageCacheKey(spreadID: spread.id, direction: direction.rawValue)
+        let key = SpreadImageCacheKey(spreadID: spread.id, direction: direction.rawValue, layout: spread.layout)
         guard spreadImageCache[key] == nil else { return }
 
-        // RTL: 高页码在左 (漫画翻书序)
-        let (left, right): (PlatformImage, PlatformImage)
-        if direction == .rightToLeft {
-            left = secondary
-            right = primary
+        let (first, second): (PlatformImage, PlatformImage)
+        if spread.layout == .vertical {
+            // 上下排列：主图在上，副图在下
+            first = primary
+            second = secondary
+        } else if direction == .rightToLeft {
+            first = secondary
+            second = primary
         } else {
-            left = primary
-            right = secondary
+            first = primary
+            second = secondary
         }
 
         #if os(iOS)
-        // `UIImage.animatedImage` itself does not always expose `cgImage`.
-        // Spreads are intentionally composited from the first frame: animating two
-        // independent pages inside one bitmap would multiply both memory and CPU use.
-        guard let leftCG = (left.images?.first ?? left).cgImage,
-              let rightCG = (right.images?.first ?? right).cgImage else { return }
+        guard let firstCG = (first.images?.first ?? first).cgImage,
+              let secondCG = (second.images?.first ?? second).cgImage else { return }
         #else
-        guard let leftCG = left.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let rightCG = right.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        guard let firstCG = first.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let secondCG = second.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         #endif
 
         let maxDimension = Self.maxDecodePixelSize
+        let layout = spread.layout
         let compositedCG = await Task.detached(priority: .userInitiated) {
-            Self.compositeCGImages(left: leftCG, right: rightCG, maxDimension: maxDimension)
+            switch layout {
+            case .horizontal:
+                return Self.compositeHorizontalCGImages(left: firstCG, right: secondCG, maxDimension: maxDimension)
+            case .vertical:
+                return Self.compositeVerticalCGImages(top: firstCG, bottom: secondCG, maxDimension: maxDimension)
+            }
         }.value
         guard let compositedCG else { return }
 
-        #if os(iOS)
-        spreadImageCache[key] = UIImage(cgImage: compositedCG)
-        #else
-        spreadImageCache[key] = NSImage(
-            cgImage: compositedCG,
-            size: NSSize(width: compositedCG.width, height: compositedCG.height)
-        )
-        #endif
+        spreadImageCache[key] = Self.platformImage(from: compositedCG)
     }
 
-    /// 双页合成只处理不可变 CGImage，可安全地在后台线程运行。
-    nonisolated private static func compositeCGImages(
+    /// 横向双页合成：将两张图等高归一化后左右拼接，避免原始像素分辨率不同导致一页大一页小。
+    nonisolated private static func compositeHorizontalCGImages(
         left: CGImage,
         right: CGImage,
         maxDimension: CGFloat
     ) -> CGImage? {
-        var maxH = CGFloat(max(left.height, right.height))
-        var totalW = CGFloat(left.width + right.width)
+        let targetH = CGFloat(max(left.height, right.height))
+        let leftScaleToH = targetH / max(1, CGFloat(left.height))
+        let rightScaleToH = targetH / max(1, CGFloat(right.height))
 
-        // 安全阀: 如果合成尺寸过大，按比例缩小
-        let sourceMaxDimension = max(totalW, maxH)
+        var leftW = CGFloat(left.width) * leftScaleToH
+        var rightW = CGFloat(right.width) * rightScaleToH
+        var totalW = leftW + rightW
+        var finalH = targetH
+
+        let sourceMaxDimension = max(totalW, finalH)
         let scale: CGFloat = sourceMaxDimension > maxDimension
             ? maxDimension / sourceMaxDimension
             : 1.0
 
         if scale < 1.0 {
+            leftW *= scale
+            rightW *= scale
             totalW *= scale
-            maxH *= scale
+            finalH *= scale
         }
 
         let outputWidth = max(1, Int(totalW.rounded(.up)))
-        let outputHeight = max(1, Int(maxH.rounded(.up)))
+        let outputHeight = max(1, Int(finalH.rounded(.up)))
         guard let context = CGContext(
             data: nil,
             width: outputWidth,
@@ -659,45 +904,61 @@ class ReaderViewModel {
         ) else { return nil }
 
         context.interpolationQuality = .high
-        let lw = CGFloat(left.width) * scale
-        let lh = CGFloat(left.height) * scale
-        let rw = CGFloat(right.width) * scale
-        let rh = CGFloat(right.height) * scale
-        let leftY = (maxH - lh) / 2
-        let rightY = (maxH - rh) / 2
-        context.draw(left, in: CGRect(x: 0, y: leftY, width: lw, height: lh))
-        context.draw(right, in: CGRect(x: lw, y: rightY, width: rw, height: rh))
+        context.draw(left, in: CGRect(x: 0, y: 0, width: leftW, height: finalH))
+        context.draw(right, in: CGRect(x: leftW, y: 0, width: rightW, height: finalH))
         return context.makeImage()
     }
 
-    // MARK: - Dominant Color (模糊背景主色调提取)
+    /// 纵向双页合成：将两张宽图等宽对齐后上下排列（CoreGraphics 原点在左下角，因此 top 绘制在上方 y = bottomH）。
+    nonisolated private static func compositeVerticalCGImages(
+        top: CGImage,
+        bottom: CGImage,
+        maxDimension: CGFloat
+    ) -> CGImage? {
+        let targetW = CGFloat(max(top.width, bottom.width))
+        let topScaleToW = targetW / max(1, CGFloat(top.width))
+        let bottomScaleToW = targetW / max(1, CGFloat(bottom.width))
 
-    /// 使用详情页已经解码/缓存的预览图提前点亮阅读背景。
-    /// 这里只读缓存，不会为氛围色额外发起网络请求。
-    func seedDominantColor(from previewSet: PreviewSet, for page: Int) {
-        guard dominantColors[page] == nil else { return }
+        var topH = CGFloat(top.height) * topScaleToW
+        var bottomH = CGFloat(bottom.height) * bottomScaleToW
+        var totalH = topH + bottomH
+        var finalW = targetW
 
-        let descriptor: (url: URL, crop: CGRect?)?
-        switch previewSet {
-        case .normal(let previews):
-            guard let preview = previews.first(where: { $0.position == page }),
-                  let url = URL(string: preview.imageUrl) else { return }
-            let crop: CGRect? = preview.clipWidth > 0 && preview.clipHeight > 0
-                ? CGRect(
-                    x: preview.offsetX,
-                    y: preview.offsetY,
-                    width: preview.clipWidth,
-                    height: preview.clipHeight
-                )
-                : nil
-            descriptor = (url, crop)
-        case .large(let previews):
-            guard let preview = previews.first(where: { $0.position == page }),
-                  let url = URL(string: preview.imageUrl) else { return }
-            descriptor = (url, nil)
+        let sourceMaxDimension = max(finalW, totalH)
+        let scale: CGFloat = sourceMaxDimension > maxDimension
+            ? maxDimension / sourceMaxDimension
+            : 1.0
+
+        if scale < 1.0 {
+            finalW *= scale
+            topH *= scale
+            bottomH *= scale
+            totalH *= scale
         }
 
-        guard let descriptor else { return }
+        let outputWidth = max(1, Int(finalW.rounded(.up)))
+        let outputHeight = max(1, Int(totalH.rounded(.up)))
+        guard let context = CGContext(
+            data: nil,
+            width: outputWidth,
+            height: outputHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        context.interpolationQuality = .high
+        context.draw(bottom, in: CGRect(x: 0, y: 0, width: finalW, height: bottomH))
+        context.draw(top, in: CGRect(x: 0, y: bottomH, width: finalW, height: topH))
+        return context.makeImage()
+    }
+
+    // MARK: - Dominant Color
+
+    func seedDominantColor(from previewSet: PreviewSet, for page: Int) {
+        guard dominantColors[page] == nil else { return }
+        guard let descriptor = previewDescriptor(for: page) else { return }
 
         if let image = ThumbnailMemoryCache.shared.get(descriptor.url),
            let cgImage = Self.cgImage(from: image) {
@@ -706,12 +967,7 @@ class ReaderViewModel {
         }
 
         var request = URLRequest(url: descriptor.url, cachePolicy: .returnCacheDataDontLoad)
-        request.setValue(
-            AppSettings.shared.gallerySite == .exHentai
-                ? "https://exhentai.org/"
-                : "https://e-hentai.org/",
-            forHTTPHeaderField: "Referer"
-        )
+        request.setValue(GalleryActionService.siteBaseURL, forHTTPHeaderField: "Referer")
         guard let data = URLCache.shared.cachedResponse(for: request)?.data else { return }
         let crop = descriptor.crop
 
@@ -759,7 +1015,6 @@ class ReaderViewModel {
         #endif
     }
 
-    /// 提取图片平均色用于模糊氛围背景 — CIFilter 在后台线程执行
     func extractDominantColor(for page: Int) {
         guard (dominantColors[page] == nil || previewSeededDominantPages.contains(page)),
               !fullColorPagesInFlight.contains(page),
@@ -786,7 +1041,6 @@ class ReaderViewModel {
         }
     }
 
-    /// 纯计算: CIFilter 提取平均色 (nonisolated, 可在任意线程运行)
     nonisolated private static func computeDominantColor(from cgImage: CGImage) -> Color? {
         let ciImage = CIImage(cgImage: cgImage)
 
@@ -802,16 +1056,19 @@ class ReaderViewModel {
                    bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
                    format: .RGBA8, colorSpace: nil)
 
+        // 预先在 sRGB 中与纯黑以 50% 混合为不透明颜色，确保 SwiftUI、AppKit 与 CoreAnimation
+        // 使用完全一致的不透明 sRGB 色彩，避免半透明叠加发白或翻页前后色差闪动。
         return Color(
-            red: Double(bitmap[0]) / 255.0,
-            green: Double(bitmap[1]) / 255.0,
-            blue: Double(bitmap[2]) / 255.0
-        ).opacity(0.5)
+            .sRGB,
+            red: (Double(bitmap[0]) / 255.0) * 0.5,
+            green: (Double(bitmap[1]) / 255.0) * 0.5,
+            blue: (Double(bitmap[2]) / 255.0) * 0.5,
+            opacity: 1.0
+        )
     }
 
     // MARK: - Memory Management
 
-    /// 主动释放距当前页过远的图片，防止 OOM
     func evictDistantPages(from page: Int) {
         let retentionRadius = min(6, max(2, AppSettings.shared.preloadImage))
         let pagesToKeep = ReaderPrefetchPlanner.retainedPages(
@@ -826,7 +1083,6 @@ class ReaderViewModel {
         }
         for p in toEvict {
             cachedImages.removeValue(forKey: p)
-            // NSCache 保留自身引用，这里只释放 Observable 层
         }
         if !toEvict.isEmpty {
             spreadImageCache = spreadImageCache.filter { key, _ in
@@ -836,8 +1092,6 @@ class ReaderViewModel {
         }
     }
 
-    /// 系统发出内存压力时只保留当前可见 spread，并取消其他尚未完成的
-    /// 网络/解码工作。NSCache 清空不会影响 cachedImages 中正在显示的图片。
     func handleMemoryPressure() {
         var visiblePages: Set<Int> = [currentPage]
         if isDoublePageEnabled,
@@ -848,6 +1102,7 @@ class ReaderViewModel {
 
         cancelImageLoads(outside: visiblePages)
         cachedImages = cachedImages.filter { visiblePages.contains($0.key) }
+        previewThumbnails = previewThumbnails.filter { visiblePages.contains($0.key) }
         spreadImageCache = spreadImageCache.filter { key, _ in
             guard let spread = spreads.first(where: { $0.id == key.spreadID }) else { return false }
             return spread.pages.allSatisfy(visiblePages.contains)
@@ -864,6 +1119,14 @@ class ReaderViewModel {
             entry.task.cancel()
         }
         imageLoadTasks.removeAll()
+        for task in inFlightPageTasks.values {
+            task.cancel()
+        }
+        inFlightPageTasks.removeAll()
+        for task in inFlightDetailPages.values {
+            task.cancel()
+        }
+        inFlightDetailPages.removeAll()
     }
 
     private func cancelImageLoads(outside pagesToKeep: Set<Int>) {
@@ -873,76 +1136,64 @@ class ReaderViewModel {
         }
     }
 
-    // MARK: - Context Switch (画廊切换身份守卫)
+    // MARK: - Context Switch
 
-    /// 身份核对守卫 — 检测是否需要切换画廊上下文
-    /// - Hit Cache: `gid` 未变且已有数据 → 跳过重新加载
-    /// - Context Switch: `gid` 变更 → 重置全部状态后加载新画廊
-    /// - Returns: `true` = 需要重新加载; `false` = 命中缓存可跳过
     func prepareForGallery(targetGid: Int64, targetToken: String) -> Bool {
         if self.gid == targetGid && self.totalPages > 0 {
-            // Hit Cache: 同一画廊且数据已就绪 → 不重新加载
             return false
         }
 
         if self.gid != targetGid {
-            // Context Switch: 换书了 → 先清空旧状态
             resetState()
         }
 
-        // 设置新身份
         self.gid = targetGid
         self.token = targetToken
         return true
     }
 
-    /// 彻底重置所有状态 — 在加载新画廊前调用
-    /// UI 会因 totalPages == 0 立即切入 Loading 状态
     private func resetState() {
         galleryGeneration = UUID()
-        // 页面状态
         currentPage = 0
         totalPages = 0
         isDownloaded = false
         lazyCurrentPage = 0
         verticalScrollPage = 0
 
-        // 双页模式
         spreads = []
         currentSpreadIndex = 0
+        pageAspectRatios.removeAll()
 
-        // 图片数据
         imageURLs.removeAll()
         originalImageURLs.removeAll()
         pagesUsingOriginalImage.removeAll()
         cachedImages.removeAll()
+        previewThumbnails.removeAll()
+        thumbnailLookupInFlight.removeAll()
+        previewSet = nil
         spreadImageCache.removeAll()
+        spreadThumbnailCache.removeAll()
         errorPages.removeAll()
         errorMessages.removeAll()
         retryingPages.removeAll()
         downloadProgress.removeAll()
         retryGeneration.removeAll()
 
-        // ⚠️ 关键: 清空 NSCache 防止旧画廊图片被复用
         Self.imageCache.removeAllObjects()
 
-        // 视觉
         dominantColors.removeAll()
         previewSeededDominantPages.removeAll()
         fullColorPagesInFlight.removeAll()
 
-        // 私有状态
         pTokens.removeAll()
-        showKeys.removeAll()
-        loadingPages.removeAll()
+        showKey = nil
+        skipHathKeys.removeAll()
         cancelBackgroundWork()
         downloadDir = nil
     }
 
-    // MARK: - Setup (Fix D-1, B-1: 从 DownloadManager 查询真实下载状态，不再信任调用方传入的 Bool)
+    // MARK: - Setup
 
-    /// 检查下载状态并设置本地目录 — 替代旧的硬编码 `isDownloaded` + `gid-token` 路径
-    /// 验证: 数据库状态 == stateFinish AND 磁盘目录存在
     func setupLocalGallery() async {
         let generation = galleryGeneration
         let galleryID = gid
@@ -988,8 +1239,7 @@ class ReaderViewModel {
 
         do {
             var request = URLRequest(url: url)
-            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                             forHTTPHeaderField: "User-Agent")
+            request.setValue(EhRequestBuilder.userAgent, forHTTPHeaderField: "User-Agent")
             request.timeoutInterval = 15
 
             let (data, _) = try await Self.session.data(for: request)
@@ -998,7 +1248,7 @@ class ReaderViewModel {
             if let match = Self.pagesPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
                let range = Range(match.range(at: 1), in: html) {
                 let pages = Int(html[range]) ?? 0
-                await MainActor.run { self.totalPages = pages }
+                self.totalPages = pages
             }
 
             let range = NSRange(html.startIndex..., in: html)
@@ -1019,7 +1269,6 @@ class ReaderViewModel {
         cancelImageLoads(outside: pagesRetainedForLoading(around: currentPage))
         await loadPage(currentPage)
         await downloadImageData(currentPage)
-        // 初次进入也必须触发氛围色，不再需要等用户翻页。
         extractDominantColor(for: currentPage)
         schedulePrefetch(around: currentPage)
     }
@@ -1032,16 +1281,14 @@ class ReaderViewModel {
         lastPrefetchPage = page
         cancelImageLoads(outside: pagesRetainedForLoading(around: page, direction: prefetchDirection))
 
-        // 更新 spread 索引
         let spreadIdx = spreadIndex(for: page)
         if spreadIdx != currentSpreadIndex {
-            await MainActor.run { self.currentSpreadIndex = spreadIdx }
+            self.currentSpreadIndex = spreadIdx
         }
 
         await loadPage(page)
         await downloadImageData(page)
 
-        // 双页模式下同时加载副页
         if isDoublePageEnabled, spreadIdx < spreads.count {
             let spread = spreads[spreadIdx]
             for p in spread.pages where p != page {
@@ -1051,26 +1298,26 @@ class ReaderViewModel {
         }
 
         schedulePrefetch(around: page)
-
-        // 提取主色调 (内部已在后台线程执行)
         extractDominantColor(for: page)
-
-        // 释放远处页面
         evictDistantPages(from: page)
     }
 
-    /// 下载图片数据到 NSCache，带进度追踪
+    /// 下载图片数据到 NSCache；若 H@H 节点失败且持有 nl 换源 key，自动换源重试一次
     func downloadImageData(
         _ index: Int,
-        priority: TaskPriority = .userInitiated
+        priority: TaskPriority = .userInitiated,
+        allowReloadKeyFallback: Bool = true
     ) async {
         guard !Task.isCancelled, index >= 0, index < totalPages else { return }
-        // 已缓存 → 直接提升到 Observable 层 (使用 gid:page 复合 key)
         let key = cacheKey(for: index)
         if let cached = Self.imageCache.object(forKey: key) {
             if cachedImages[index] == nil {
                 cachedImages[index] = cached
             }
+            if cached.size.height > 0 {
+                recordPageAspectRatio(cached.size.width / cached.size.height, for: index)
+            }
+            extractDominantColor(for: index)
             return
         }
         let galleryID = gid
@@ -1078,26 +1325,21 @@ class ReaderViewModel {
         guard let urlString = imageURLs[index], let url = URL(string: urlString) else { return }
         let performanceInterval = PerformanceDiagnostics.begin("ReaderImageLoadDecode")
         defer { performanceInterval.end() }
-        // Register before the first suspension: visible loading and prefetch
-        // share disk reads and decoding, not just network requests.
+
         let entry: InFlightImageLoad
         if let existing = imageLoadTasks[index] {
             entry = existing
         } else {
             var request = URLRequest(url: url)
-            request.setValue(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                forHTTPHeaderField: "User-Agent"
-            )
+            request.setValue(EhRequestBuilder.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue(GalleryActionService.siteBaseURL, forHTTPHeaderField: "Referer")
-            request.timeoutInterval = 60
+            request.timeoutInterval = 45
 
             let session = Self.session
             let original = pagesUsingOriginalImage.contains(index)
             let id = UUID()
             let task = Task.detached(priority: priority) {
                 guard !Task.isCancelled else { return ImageLoadOutcome.cancelled }
-                // A permanent download takes precedence over the reading cache.
                 if url.isFileURL {
                     do {
                         let data = try Data(contentsOf: url, options: .mappedIfSafe)
@@ -1128,6 +1370,12 @@ class ReaderViewModel {
                             throw URLError(.badServerResponse)
                         }
                         guard !Task.isCancelled else { return ImageLoadOutcome.cancelled }
+                        // 反劫持/HTML 错误页检测
+                        if data.count < 2048,
+                           let text = String(data: data, encoding: .utf8),
+                           text.contains("<html") || text.contains("<!DOCTYPE") {
+                            throw URLError(.cannotDecodeContentData)
+                        }
                         guard let image = Self.downsampledImage(
                             data: data,
                             maxPixelSize: maxPixelSize
@@ -1145,8 +1393,9 @@ class ReaderViewModel {
                         guard attempt < 2 else {
                             return ImageLoadOutcome.failure(error.localizedDescription)
                         }
+                        let backoffMs = Int64(450 * (1 << attempt)) + Int64.random(in: 0...180)
                         do {
-                            try await Task.sleep(for: .seconds(1 << attempt))
+                            try await Task.sleep(for: .milliseconds(backoffMs))
                         } catch {
                             return ImageLoadOutcome.cancelled
                         }
@@ -1159,8 +1408,6 @@ class ReaderViewModel {
         }
 
         let outcome = await entry.task.value
-        // A retry, source change or gallery reset revokes the old task's right
-        // to publish. Only one of its coalesced callers consumes the result.
         guard imageLoadTasks[index]?.id == entry.id else { return }
         imageLoadTasks.removeValue(forKey: index)
         guard gid == galleryID, imageURLs[index] == urlString, cacheKey(for: index) == key else { return }
@@ -1172,28 +1419,45 @@ class ReaderViewModel {
             if pagesRetainedForLoading(around: currentPage).contains(index) {
                 cachedImages[index] = image
             }
+            if image.size.height > 0 {
+                recordPageAspectRatio(image.size.width / image.size.height, for: index)
+            }
+            extractDominantColor(for: index)
             downloadProgress.removeValue(forKey: index)
             errorPages.remove(index)
             errorMessages.removeValue(forKey: index)
             evictDistantPages(from: currentPage)
-        case .invalidData:
-            errorPages.insert(index)
-            errorMessages[index] = AppLocalization.localized("图片数据无效")
-            downloadProgress.removeValue(forKey: index)
-        case .failure(let message):
-            guard !Task.isCancelled else { return }
-            debugLog("[Reader] Image download failed page \(index): \(message)")
-            errorPages.insert(index)
-            errorMessages[index] = AppLocalization.format("下载失败: %@", message)
+        case .invalidData, .failure:
+            // 若持有 E-Hentai nl 换源 key，自动请求新 H@H 节点再试一次，显著提升重试成功率
+            if allowReloadKeyFallback,
+               !url.isFileURL,
+               !pagesUsingOriginalImage.contains(index),
+               let nlKey = skipHathKeys[index], !nlKey.isEmpty {
+                debugLog("[Reader] Image load failed page \(index), switching H@H node via nl=\(nlKey)")
+                GalleryCache.shared.removeImageURL(gid: gid, page: index)
+                imageURLs[index] = nil
+                await loadPage(index, reloadKey: nlKey)
+                if imageURLs[index] != nil {
+                    await downloadImageData(index, priority: priority, allowReloadKeyFallback: false)
+                    return
+                }
+            }
+
+            if case .invalidData = outcome {
+                errorPages.insert(index)
+                errorMessages[index] = AppLocalization.localized("图片数据无效")
+            } else if case .failure(let message) = outcome {
+                guard !Task.isCancelled else { return }
+                debugLog("[Reader] Image download failed page \(index): \(message)")
+                errorPages.insert(index)
+                errorMessages[index] = AppLocalization.format("下载失败: %@", message)
+            }
             downloadProgress.removeValue(forKey: index)
         case .cancelled:
             return
         }
     }
 
-    /// Re-resolves the page and replaces the displayed source with the site's
-    /// "Download original" URL. Revoke the scaled-image task before switching
-    /// to the original's independent disk and memory cache entries.
     func loadOriginalImage(_ index: Int) async {
         guard index >= 0, index < totalPages else { return }
         let generation = galleryGeneration
@@ -1209,23 +1473,19 @@ class ReaderViewModel {
         Self.imageCache.removeObject(forKey: cacheKey(for: index))
         cachedImages.removeValue(forKey: index)
         spreadImageCache.removeAll(keepingCapacity: true)
-        dominantColors.removeValue(forKey: index)
+        previewSeededDominantPages.insert(index)
         imageURLs[index] = originalURL.absoluteString
         pagesUsingOriginalImage.insert(index)
         errorPages.remove(index)
-        await downloadImageData(index)
+        await downloadImageData(index, allowReloadKeyFallback: false)
     }
 
-    /// 预览菜单直接保存/拷贝原图时使用。只获取原始字节，不创建大尺寸
-    /// 解码图或污染阅读器当前页缓存，避免一次菜单操作带来额外内存峰值。
     func originalSourceImageData(for index: Int) async throws -> Data {
         guard index >= 0, index < totalPages else { throw URLError(.badURL) }
         let url = try await resolveOriginalImageURL(for: index)
         return try await sourceImageData(from: url)
     }
 
-    /// Returns the exact bytes behind the current page URL. Unlike the image
-    /// used for display, this data has not been downsampled by the reader.
     func sourceImageData(for index: Int) async throws -> Data {
         guard let source = imageURLs[index], let url = URL(string: source) else {
             throw URLError(.badURL)
@@ -1242,10 +1502,7 @@ class ReaderViewModel {
             return data
         }
         var request = URLRequest(url: url)
-        request.setValue(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            forHTTPHeaderField: "User-Agent"
-        )
+        request.setValue(EhRequestBuilder.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(GalleryActionService.siteBaseURL, forHTTPHeaderField: "Referer")
         request.timeoutInterval = 90
         let (data, response) = try await Self.session.data(for: request)
@@ -1276,10 +1533,7 @@ class ReaderViewModel {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: pageURL)
-        request.setValue(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            forHTTPHeaderField: "User-Agent"
-        )
+        request.setValue(EhRequestBuilder.userAgent, forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 20
         let (data, response) = try await Self.session.data(for: request)
         try Task.checkCancellation()
@@ -1288,33 +1542,25 @@ class ReaderViewModel {
            !(200...299).contains(response.statusCode) {
             throw URLError(.badServerResponse)
         }
-        cacheOriginalImageURL(
-            from: String(data: data, encoding: .utf8) ?? "",
-            for: index
-        )
+        let html = String(data: data, encoding: .utf8) ?? ""
+        if let parsed = try? GalleryPageParser.parse(html), let orig = parsed.originImageUrl {
+            originalImageURLs[index] = orig
+        }
         guard let resolved = originalImageURLs[index], let url = URL(string: resolved) else {
             throw URLError(.cannotParseResponse)
         }
         return url
     }
 
-    private func cacheOriginalImageURL(from html: String, for index: Int) {
-        guard let match = Self.originalImagePattern.firstMatch(
-            in: html,
-            range: NSRange(html.startIndex..., in: html)
-        ), let range = Range(match.range(at: 1), in: html) else { return }
-        originalImageURLs[index] = String(html[range])
-            .replacingOccurrences(of: "&amp;", with: "&")
-    }
-
-    /// 带重试的页面 URL 获取 (最多 5 次)
+    /// 带退避与抖动重试的页面 URL 获取 (最多 5 次)
     func loadPageWithRetry(_ index: Int) async {
         let maxRetries = 5
         let generation = galleryGeneration
         for attempt in 0..<maxRetries {
             guard !Task.isCancelled, generation == galleryGeneration else { return }
             retryingPages[index] = attempt
-            await loadPage(index)
+            let nlKey = attempt > 0 ? skipHathKeys[index] : nil
+            await loadPage(index, reloadKey: nlKey)
             guard !Task.isCancelled, generation == galleryGeneration else { return }
             if imageURLs[index] != nil {
                 retryingPages.removeValue(forKey: index)
@@ -1322,8 +1568,8 @@ class ReaderViewModel {
             }
             if errorPages.contains(index) { return }
             guard !Task.isCancelled else { return }
-            let delay = UInt64(pow(2.0, Double(attempt))) * 1_000_000_000
-            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            let backoffMs = Int64(500 * (1 << min(attempt, 4))) + Int64.random(in: 0...220)
+            do { try await Task.sleep(for: .milliseconds(backoffMs)) } catch { return }
         }
         guard !Task.isCancelled, generation == galleryGeneration else { return }
         errorPages.insert(index)
@@ -1331,90 +1577,104 @@ class ReaderViewModel {
         retryingPages.removeValue(forKey: index)
     }
 
-    func loadPage(_ index: Int) async {
+    func loadPage(_ index: Int, reloadKey: String? = nil) async {
         guard index >= 0, index < totalPages else { return }
         let generation = galleryGeneration
-        guard imageURLs[index] == nil else { return }
-        if loadingPages[index] != nil {
-            // 可见页与预取命中同一 HTML 请求时等待该请求，而不是直接返回。
-            // 若原预取被取消，集合会在 defer 中释放，当前调用随后接管重试。
-            while loadingPages[index] != nil {
-                do {
-                    try await Task.sleep(for: .milliseconds(20))
-                } catch {
-                    return
-                }
-                guard generation == galleryGeneration else { return }
-            }
-            guard imageURLs[index] == nil else { return }
-            guard !Task.isCancelled else { return }
+        if reloadKey == nil, imageURLs[index] != nil { return }
+
+        if reloadKey == nil, let existingTask = inFlightPageTasks[index] {
+            await existingTask.value
+            return
         }
 
-        // 优先本地 (Fix D-1: 通过 DownloadManager 统一路径，本地找不到时回退网络)
-        if isDownloaded, let dir = downloadDir {
+        // 优先本地
+        if reloadKey == nil, isDownloaded, let dir = downloadDir {
             if let localURL = SpiderInfoFile.getLocalImageURL(in: dir, pageIndex: index) {
                 imageURLs[index] = localURL.absoluteString
                 errorPages.remove(index)
                 return
             }
-            // 本地文件缺失 — 不 return，继续尝试网络加载
         }
 
-        // URL 缓存
-        if let cached = GalleryCache.shared.getImageURL(gid: gid, page: index) {
+        // URL 缓存（换源重试时跳过缓存）
+        if reloadKey == nil, let cached = GalleryCache.shared.getImageURL(gid: gid, page: index) {
             imageURLs[index] = cached
             errorPages.remove(index)
             return
         }
 
-        let requestID = UUID()
-        loadingPages[index] = requestID
-        defer {
-            if loadingPages[index] == requestID { loadingPages.removeValue(forKey: index) }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performLoadPage(index: index, generation: generation, reloadKey: reloadKey)
         }
+        if reloadKey == nil {
+            inFlightPageTasks[index] = task
+        }
+        await task.value
+        if reloadKey == nil {
+            inFlightPageTasks.removeValue(forKey: index)
+        }
+    }
 
+    private func performLoadPage(index: Int, generation: UUID, reloadKey: String?) async {
         do {
-            let site = GalleryActionService.siteBaseURL
-            let pageUrl: String
-
-            if let pToken = pTokens[index] {
-                pageUrl = "\(site)s/\(pToken)/\(gid)-\(index + 1)"
+            let pToken: String
+            if let cachedToken = pTokens[index] {
+                pToken = cachedToken
             } else {
-                let pToken = try await fetchPToken(page: index)
-                guard generation == galleryGeneration, loadingPages[index] == requestID else { return }
-                pTokens[index] = pToken
-                pageUrl = "\(site)s/\(pToken)/\(gid)-\(index + 1)"
+                let fetched = try await fetchPToken(page: index)
+                guard generation == galleryGeneration else { return }
+                pTokens[index] = fetched
+                pToken = fetched
             }
 
-            guard let url = URL(string: pageUrl) else { return }
+            // 1. 若已有 showKey 且非换源重试，优先走轻量级 JSON showpage API（体积极小、速度更快）
+            if reloadKey == nil, let currentShowKey = showKey, !currentShowKey.isEmpty {
+                do {
+                    let apiResult = try await EhAPI.shared.getGalleryPageApi(
+                        gid: gid,
+                        index: index,
+                        pToken: pToken,
+                        showKey: currentShowKey,
+                        previousPToken: index > 0 ? pTokens[index - 1] : nil
+                    )
+                    guard !Task.isCancelled, generation == galleryGeneration else { return }
+                    if !apiResult.imageUrl.isEmpty {
+                        applyParsedPageResult(apiResult, for: index)
+                        return
+                    }
+                } catch {
+                    // showKey 过期或接口异常时清除 showKey 并自动回退到 HTML 页面请求
+                    showKey = nil
+                }
+            }
+
+            // 2. HTML GET 请求（支持 ?nl= 换源）
+            let site = GalleryActionService.siteBaseURL
+            let nlSuffix: String
+            if let reloadKey, !reloadKey.isEmpty,
+               let encoded = reloadKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                nlSuffix = "?nl=\(encoded)"
+            } else {
+                nlSuffix = ""
+            }
+            guard let url = URL(string: "\(site)s/\(pToken)/\(gid)-\(index + 1)\(nlSuffix)") else { return }
 
             var request = URLRequest(url: url)
-            request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                             forHTTPHeaderField: "User-Agent")
-            request.timeoutInterval = 15
+            request.setValue(EhRequestBuilder.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue(site, forHTTPHeaderField: "Referer")
+            request.timeoutInterval = 18
 
-            let (data, _) = try await Self.session.data(for: request)
+            let (data, response) = try await Self.session.data(for: request)
             try Task.checkCancellation()
-            guard generation == galleryGeneration, loadingPages[index] == requestID else { return }
+            guard generation == galleryGeneration else { return }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+
             let html = String(data: data, encoding: .utf8) ?? ""
-            cacheOriginalImageURL(from: html, for: index)
-
-            if let m = Self.imgSrcPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-               let r = Range(m.range(at: 1), in: html) {
-                let imgUrl = String(html[r])
-                GalleryCache.shared.putImageURL(imgUrl, gid: gid, page: index)
-                imageURLs[index] = imgUrl
-                errorPages.remove(index)
-            } else {
-                debugLog("[Reader] Failed to extract image URL from page HTML for page \(index)")
-                errorPages.insert(index)
-                return
-            }
-
-            if let m = Self.showKeyPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-               let r = Range(m.range(at: 1), in: html) {
-                showKeys[index] = String(html[r])
-            }
+            let parsed = try GalleryPageParser.parse(html)
+            applyParsedPageResult(parsed, for: index)
         } catch is CancellationError {
             return
         } catch let urlError as URLError where urlError.code == .cancelled {
@@ -1426,9 +1686,28 @@ class ReaderViewModel {
         }
     }
 
+    private func applyParsedPageResult(_ parsed: GalleryPageResult, for index: Int) {
+        if let sk = parsed.showKey, !sk.isEmpty {
+            showKey = sk
+        }
+        if let nl = parsed.skipHathKey, !nl.isEmpty {
+            skipHathKeys[index] = nl
+        }
+        if let orig = parsed.originImageUrl, !orig.isEmpty {
+            originalImageURLs[index] = orig
+        }
+        if !parsed.imageUrl.isEmpty {
+            GalleryCache.shared.putImageURL(parsed.imageUrl, gid: gid, page: index)
+            imageURLs[index] = parsed.imageUrl
+            errorPages.remove(index)
+        }
+    }
+
     func retryLoadPage(_ index: Int) async {
         let generation = galleryGeneration
+        let existingNL = skipHathKeys[index]
         imageLoadTasks.removeValue(forKey: index)?.task.cancel()
+        inFlightPageTasks.removeValue(forKey: index)?.cancel()
         Self.imageCache.removeObject(forKey: cacheKey(for: index))
         pagesUsingOriginalImage.remove(index)
         imageURLs[index] = nil
@@ -1440,10 +1719,16 @@ class ReaderViewModel {
         downloadProgress.removeValue(forKey: index)
         retryGeneration[index, default: 0] += 1
         Self.imageCache.removeObject(forKey: cacheKey(for: index))
-        pTokens.removeValue(forKey: index)
         GalleryCache.shared.removeImageURL(gid: gid, page: index)
-        loadingPages.removeValue(forKey: index)
-        await loadPageWithRetry(index)
+        // 手动重试时优先使用 nl 换源，无需清除有效 pToken
+        if let existingNL, !existingNL.isEmpty {
+            await loadPage(index, reloadKey: existingNL)
+        }
+        if imageURLs[index] == nil {
+            pTokens.removeValue(forKey: index)
+            showKey = nil
+            await loadPageWithRetry(index)
+        }
         guard !Task.isCancelled, generation == galleryGeneration else { return }
         await downloadImageData(index)
     }
@@ -1456,8 +1741,6 @@ class ReaderViewModel {
         }
     }
 
-    /// 方向感知预加载：快速反向翻页会取消旧计划；低数据模式和昂贵网络
-    /// 会主动缩小窗口，避免无用请求占用带宽与图片解码内存。
     func preload(around page: Int, direction: Int = 1) async {
         let configured = AppSettings.shared.preloadImage
         let preloadNum: Int
@@ -1478,7 +1761,6 @@ class ReaderViewModel {
         )
         guard !pagesToLoad.isEmpty else { return }
 
-        // 同时最多处理 3 页，避免高分辨率图片并发解码造成瞬时内存峰值。
         await withTaskGroup(of: Void.self) { group in
             var iterator = pagesToLoad.makeIterator()
             for _ in 0..<min(3, pagesToLoad.count) {
@@ -1519,37 +1801,53 @@ class ReaderViewModel {
         return pages
     }
 
+    /// 合并同一 20 页详情分页的并发 pToken 请求，避免跨页边界时重复拉取同一 HTML
     private func fetchPToken(page: Int) async throws -> String {
-        let generation = galleryGeneration
-        let site = GalleryActionService.siteBaseURL
+        if let pt = pTokens[page] { return pt }
         let detailPage = page / 20
-        let urlStr = "\(site)g/\(gid)/\(token)/\(detailPage > 0 ? "?p=\(detailPage)" : "")"
-        guard let url = URL(string: urlStr) else {
-            throw NSError(domain: "", code: -1, userInfo: [NSLocalizedDescriptionKey: "Bad URL"])
+        let generation = galleryGeneration
+
+        if let existingTask = inFlightDetailPages[detailPage] {
+            try await existingTask.value
+            if let pt = pTokens[page] { return pt }
         }
 
-        var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                         forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 15
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let site = GalleryActionService.siteBaseURL
+            let urlStr = "\(site)g/\(self.gid)/\(self.token)/\(detailPage > 0 ? "?p=\(detailPage)" : "")"
+            guard let url = URL(string: urlStr) else {
+                throw URLError(.badURL)
+            }
 
-        let (data, _) = try await Self.session.data(for: request)
-        try Task.checkCancellation()
-        guard generation == galleryGeneration else { throw CancellationError() }
-        let html = String(data: data, encoding: .utf8) ?? ""
+            var request = URLRequest(url: url)
+            request.setValue(EhRequestBuilder.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue(site, forHTTPHeaderField: "Referer")
+            request.timeoutInterval = 18
 
-        let range = NSRange(html.startIndex..., in: html)
-        let matches = Self.pTokenUrlPattern.matches(in: html, range: range)
+            let (data, response) = try await Self.session.data(for: request)
+            try Task.checkCancellation()
+            guard generation == self.galleryGeneration else { throw CancellationError() }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            let html = String(data: data, encoding: .utf8) ?? ""
 
-        for m in matches {
-            guard let ptRange = Range(m.range(at: 1), in: html),
-                  let pnRange = Range(m.range(at: 3), in: html) else { continue }
-            let pt = String(html[ptRange])
-            let pn = Int(html[pnRange]) ?? 0
-            pTokens[pn - 1] = pt
+            let range = NSRange(html.startIndex..., in: html)
+            let matches = Self.pTokenUrlPattern.matches(in: html, range: range)
+            for m in matches {
+                guard let ptRange = Range(m.range(at: 1), in: html),
+                      let pnRange = Range(m.range(at: 3), in: html) else { continue }
+                let pt = String(html[ptRange])
+                let pn = Int(html[pnRange]) ?? 0
+                self.pTokens[pn - 1] = pt
+            }
         }
+        inFlightDetailPages[detailPage] = task
+        defer { inFlightDetailPages.removeValue(forKey: detailPage) }
+        try await task.value
 
         if let pt = pTokens[page] { return pt }
-        throw NSError(domain: "", code: -1, userInfo: [NSLocalizedDescriptionKey: "pToken not found"])
+        throw NSError(domain: "ReaderViewModel", code: -1, userInfo: [NSLocalizedDescriptionKey: "pToken not found"])
     }
 }

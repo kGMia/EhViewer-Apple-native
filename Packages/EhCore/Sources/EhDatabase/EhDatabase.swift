@@ -1,6 +1,60 @@
+import Darwin
+import Dispatch
 import Foundation
 import GRDB
 import EhModels
+
+/// GRDB 的 `DatabasePool` 内部通过 `DispatchSemaphore` 管理连接池（`Pool.swift`）。
+/// 由于 `DispatchSemaphore` 无所有权概念、系统无法自动做 QoS 优先级继承，若后台 `.utility` /
+/// `.background` 线程直接持连接池信号量，会导致等待连接池的 `.userInitiated` 线程触发
+/// Priority Inversion。此包装在低于 `.userInitiated` 的调用线程进入连接池期间临时拉齐 QoS。
+private struct QoSAlignedDatabaseAccess: Sendable {
+    let writer: any DatabaseWriter
+    private let elevationQueue = DispatchQueue(
+        label: "com.ehviewer.database.qos-floor",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private func withPoolQoSFloor<T>(_ operation: () throws -> T) throws -> T {
+        if qos_class_self().rawValue < QOS_CLASS_USER_INITIATED.rawValue {
+            return try withoutActuallyEscaping(operation) { escapableOp in
+                nonisolated(unsafe) let op = escapableOp
+                nonisolated(unsafe) var result: Result<T, Error>?
+                let item = DispatchWorkItem(qos: .userInitiated, flags: .enforceQoS) {
+                    result = Result { try op() }
+                }
+                elevationQueue.sync(execute: item)
+                return try result!.get()
+            }
+        }
+        return try operation()
+    }
+
+    func read<T>(_ value: (Database) throws -> T) throws -> T {
+        try withPoolQoSFloor {
+            try writer.read(value)
+        }
+    }
+
+    func write<T>(_ updates: (Database) throws -> T) throws -> T {
+        try withPoolQoSFloor {
+            try writer.write(updates)
+        }
+    }
+
+    func barrierWriteWithoutTransaction<T>(_ updates: (Database) throws -> T) throws -> T {
+        try withPoolQoSFloor {
+            try writer.barrierWriteWithoutTransaction(updates)
+        }
+    }
+
+    func backup(to destDb: any DatabaseWriter) throws {
+        try withPoolQoSFloor {
+            try writer.backup(to: destDb)
+        }
+    }
+}
 
 // MARK: - 数据库管理器 (对应 Android EhDB.java + GreenDAO)
 // 使用 GRDB.swift 替代 Android GreenDAO
@@ -47,19 +101,14 @@ public final class EhDatabase: Sendable {
     /// 标记是否处于降级模式（内存数据库，重启后数据丢失）
     public let isDegraded: Bool
 
-    private let dbQueue: DatabaseQueue
+    private let dbQueue: QoSAlignedDatabaseAccess
 
-    init(inMemory: Bool = false) throws {
+    init(inMemory: Bool = false, customPath: String? = nil) throws {
         self.isDegraded = inMemory
 
         var config = Configuration()
-
-        // 启用 WAL 模式: 更好的写入性能 + 崩溃恢复能力
-        if !inMemory {
-            config.prepareDatabase { db in
-                try db.execute(sql: "PRAGMA journal_mode=WAL")
-            }
-        }
+        config.qos = .userInitiated
+        config.maximumReaderCount = 8
 
         #if DEBUG
         config.prepareDatabase { db in
@@ -67,14 +116,17 @@ public final class EhDatabase: Sendable {
         }
         #endif
 
+        let rawWriter: any DatabaseWriter
         if inMemory {
-            dbQueue = try DatabaseQueue(configuration: config)
+            rawWriter = try DatabaseQueue(configuration: config)
         } else {
-            let dbPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+            let dbPath = customPath ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
                 .first!.appendingPathComponent("eh.sqlite").path
-            dbQueue = try DatabaseQueue(path: dbPath, configuration: config)
+            // DatabasePool 自动启用 WAL 模式并提供并发只读连接池 + 串行写入连接
+            rawWriter = try DatabasePool(path: dbPath, configuration: config)
         }
-        try migrator.migrate(dbQueue)
+        dbQueue = QoSAlignedDatabaseAccess(writer: rawWriter)
+        try migrator.migrate(rawWriter)
     }
 
     // MARK: - Schema 迁移
@@ -286,7 +338,131 @@ public final class EhDatabase: Sendable {
             }
         }
 
+        migrator.registerMigration("v7-sync-tombstones") { db in
+            try db.create(table: "syncTombstone", ifNotExists: true) { t in
+                t.primaryKey("entityKey", .text)
+                t.column("deletedAt", .double).notNull()
+            }
+        }
+
         return migrator
+    }
+
+    // MARK: - 同步墓碑
+
+    public static let historyClearedTombstoneKey = "hist_cleared_at"
+
+    public static func historyTombstoneKey(gid: Int64) -> String { "hist:\(gid)" }
+    public static func localFavoriteTombstoneKey(gid: Int64) -> String { "fav:\(gid)" }
+    public static func watchLaterTombstoneKey(gid: Int64) -> String { "wl:\(gid)" }
+    public static func bookmarkTombstoneKey(gid: Int64) -> String { "bm:\(gid)" }
+
+    public static func quickSearchTombstoneKey(_ record: QuickSearchRecord) -> String {
+        "qs:\(record.name ?? "")|\(record.mode)|\(record.category)|\(record.keyword ?? "")|\(record.advanceSearch)|\(record.minRating)|\(record.pageFrom)|\(record.pageTo)"
+    }
+
+    public static func filterTombstoneKey(_ record: FilterRecord) -> String {
+        "flt:\(record.mode)|\(record.text ?? "")"
+    }
+
+    private static func upsertTombstone(
+        db: Database,
+        key: String,
+        deletedAt: TimeInterval = Date().timeIntervalSince1970
+    ) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO syncTombstone (entityKey, deletedAt) VALUES (?, ?)
+            ON CONFLICT(entityKey) DO UPDATE SET deletedAt = MAX(syncTombstone.deletedAt, excluded.deletedAt)
+            """,
+            arguments: [key, deletedAt]
+        )
+    }
+
+    private static func deleteTombstone(db: Database, key: String) throws {
+        try db.execute(sql: "DELETE FROM syncTombstone WHERE entityKey = ?", arguments: [key])
+    }
+
+    public func getAllSyncTombstones() throws -> [String: TimeInterval] {
+        try dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT entityKey, deletedAt FROM syncTombstone")
+            var result: [String: TimeInterval] = [:]
+            result.reserveCapacity(rows.count)
+            for row in rows {
+                let key: String = row["entityKey"]
+                let deletedAt: TimeInterval = row["deletedAt"]
+                result[key] = deletedAt
+            }
+            return result
+        }
+    }
+
+    public func mergeSyncTombstones(
+        _ remote: [String: TimeInterval],
+        retentionSeconds: TimeInterval = 90 * 86400
+    ) throws -> [String: TimeInterval] {
+        let cutoff = Date().timeIntervalSince1970 - retentionSeconds
+        return try dbQueue.write { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT entityKey, deletedAt FROM syncTombstone")
+            var merged: [String: TimeInterval] = [:]
+            merged.reserveCapacity(rows.count + remote.count)
+            for row in rows {
+                let key: String = row["entityKey"]
+                let deletedAt: TimeInterval = row["deletedAt"]
+                if deletedAt >= cutoff {
+                    merged[key] = max(merged[key] ?? 0, deletedAt)
+                }
+            }
+            for (key, deletedAt) in remote where deletedAt >= cutoff {
+                merged[key] = max(merged[key] ?? 0, deletedAt)
+            }
+
+            try db.execute(sql: "DELETE FROM syncTombstone")
+            for (key, deletedAt) in merged {
+                try db.execute(
+                    sql: "INSERT INTO syncTombstone (entityKey, deletedAt) VALUES (?, ?)",
+                    arguments: [key, deletedAt]
+                )
+            }
+            return merged
+        }
+    }
+
+    public func purgeRecordsMatchingSyncTombstones(
+        historyGIDs: [Int64],
+        localFavoriteGIDs: [Int64],
+        watchLaterGIDs: [Int64],
+        bookmarkGIDs: [Int64],
+        quickSearchIDs: [Int64],
+        filterIDs: [Int64]
+    ) throws {
+        guard !historyGIDs.isEmpty
+            || !localFavoriteGIDs.isEmpty
+            || !watchLaterGIDs.isEmpty
+            || !bookmarkGIDs.isEmpty
+            || !quickSearchIDs.isEmpty
+            || !filterIDs.isEmpty else { return }
+
+        try dbQueue.write { db in
+            for gid in historyGIDs {
+                _ = try HistoryRecord.deleteOne(db, key: gid)
+            }
+            for gid in localFavoriteGIDs {
+                _ = try LocalFavoriteRecord.deleteOne(db, key: gid)
+            }
+            for gid in watchLaterGIDs {
+                _ = try WatchLaterRecord.deleteOne(db, key: gid)
+            }
+            for gid in bookmarkGIDs {
+                _ = try BookmarkRecord.deleteOne(db, key: gid)
+            }
+            for id in quickSearchIDs {
+                _ = try QuickSearchRecord.deleteOne(db, key: id)
+            }
+            for id in filterIDs {
+                _ = try FilterRecord.deleteOne(db, key: id)
+            }
+        }
     }
 
     public func reorderDownloads(moving ids: [Int64], before destination: Int64?) throws {
@@ -356,6 +532,7 @@ public final class EhDatabase: Sendable {
     public func insertHistory(_ record: HistoryRecord) throws {
         try dbQueue.write { db in
             try record.save(db)  // INSERT OR REPLACE
+            try Self.deleteTombstone(db: db, key: Self.historyTombstoneKey(gid: record.gid))
         }
     }
 
@@ -368,12 +545,14 @@ public final class EhDatabase: Sendable {
     public func deleteHistory(gid: Int64) throws {
         try dbQueue.write { db in
             _ = try HistoryRecord.deleteOne(db, key: gid)
+            try Self.upsertTombstone(db: db, key: Self.historyTombstoneKey(gid: gid))
         }
     }
 
     public func clearHistory() throws {
         try dbQueue.write { db in
             _ = try HistoryRecord.deleteAll(db)
+            try Self.upsertTombstone(db: db, key: Self.historyClearedTombstoneKey)
         }
     }
 
@@ -400,6 +579,7 @@ public final class EhDatabase: Sendable {
     public func insertLocalFavorite(_ record: LocalFavoriteRecord) throws {
         try dbQueue.write { db in
             try record.save(db)
+            try Self.deleteTombstone(db: db, key: Self.localFavoriteTombstoneKey(gid: record.gid))
         }
     }
 
@@ -412,6 +592,7 @@ public final class EhDatabase: Sendable {
     public func deleteLocalFavorite(gid: Int64) throws {
         try dbQueue.write { db in
             _ = try LocalFavoriteRecord.deleteOne(db, key: gid)
+            try Self.upsertTombstone(db: db, key: Self.localFavoriteTombstoneKey(gid: gid))
         }
     }
 
@@ -522,6 +703,7 @@ public final class EhDatabase: Sendable {
     public func saveToWatchLater(_ record: WatchLaterRecord) throws {
         try dbQueue.write { db in
             try record.save(db)
+            try Self.deleteTombstone(db: db, key: Self.watchLaterTombstoneKey(gid: record.gid))
         }
     }
 
@@ -540,12 +722,18 @@ public final class EhDatabase: Sendable {
     public func deleteWatchLater(gid: Int64) throws {
         try dbQueue.write { db in
             _ = try WatchLaterRecord.deleteOne(db, key: gid)
+            try Self.upsertTombstone(db: db, key: Self.watchLaterTombstoneKey(gid: gid))
         }
     }
 
     public func clearWatchLater() throws {
         try dbQueue.write { db in
+            let gids = try Int64.fetchAll(db, sql: "SELECT gid FROM watchLater")
             _ = try WatchLaterRecord.deleteAll(db)
+            let now = Date().timeIntervalSince1970
+            for gid in gids {
+                try Self.upsertTombstone(db: db, key: Self.watchLaterTombstoneKey(gid: gid), deletedAt: now)
+            }
         }
     }
 
@@ -560,11 +748,15 @@ public final class EhDatabase: Sendable {
     public func insertQuickSearch(_ record: QuickSearchRecord) throws {
         try dbQueue.write { db in
             try record.insert(db)
+            try Self.deleteTombstone(db: db, key: Self.quickSearchTombstoneKey(record))
         }
     }
 
     public func deleteQuickSearch(id: Int64) throws {
         try dbQueue.write { db in
+            if let record = try QuickSearchRecord.fetchOne(db, key: id) {
+                try Self.upsertTombstone(db: db, key: Self.quickSearchTombstoneKey(record))
+            }
             _ = try QuickSearchRecord.deleteOne(db, key: id)
         }
     }
@@ -595,11 +787,15 @@ public final class EhDatabase: Sendable {
     public func insertFilter(_ record: FilterRecord) throws {
         try dbQueue.write { db in
             try record.insert(db)
+            try Self.deleteTombstone(db: db, key: Self.filterTombstoneKey(record))
         }
     }
 
     public func deleteFilter(id: Int64) throws {
         try dbQueue.write { db in
+            if let record = try FilterRecord.fetchOne(db, key: id) {
+                try Self.upsertTombstone(db: db, key: Self.filterTombstoneKey(record))
+            }
             _ = try FilterRecord.deleteOne(db, key: id)
         }
     }
@@ -632,6 +828,7 @@ public final class EhDatabase: Sendable {
     public func updateQuickSearch(_ record: QuickSearchRecord) throws {
         try dbQueue.write { db in
             try record.update(db)
+            try Self.deleteTombstone(db: db, key: Self.quickSearchTombstoneKey(record))
         }
     }
 
@@ -639,6 +836,7 @@ public final class EhDatabase: Sendable {
         try dbQueue.write { db in
             for record in records {
                 try record.insert(db)
+                try Self.deleteTombstone(db: db, key: Self.quickSearchTombstoneKey(record))
             }
         }
     }
@@ -740,12 +938,14 @@ public final class EhDatabase: Sendable {
     public func insertBookmark(_ record: BookmarkRecord) throws {
         try dbQueue.write { db in
             try record.save(db)
+            try Self.deleteTombstone(db: db, key: Self.bookmarkTombstoneKey(gid: record.gid))
         }
     }
 
     public func deleteBookmark(gid: Int64) throws {
         try dbQueue.write { db in
             _ = try BookmarkRecord.deleteOne(db, key: gid)
+            try Self.upsertTombstone(db: db, key: Self.bookmarkTombstoneKey(gid: gid))
         }
     }
 
@@ -883,8 +1083,8 @@ public final class EhDatabase: Sendable {
                 return
             }
 
-            // VACUUM 必须在事务外执行
-            try dbQueue.writeWithoutTransaction { db in
+            // VACUUM 必须在事务外执行，使用 barrierWriteWithoutTransaction 确保与并发读互斥
+            try dbQueue.barrierWriteWithoutTransaction { db in
                 // 先 checkpoint WAL 文件, 减少 VACUUM 耗时
                 try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
                 // VACUUM: 重建数据库文件, 回收碎片空间
@@ -894,6 +1094,62 @@ public final class EhDatabase: Sendable {
             print("[EhDatabase] ✅ Maintenance completed: VACUUM + WAL checkpoint")
         } catch {
             print("[EhDatabase] ⚠️ Maintenance failed: \(error)")
+        }
+    }
+
+    // MARK: - 响应式观测 (GRDB ValueObservation)
+
+    /// 实时观测浏览历史变更（按访问时间倒序，限制条数）。
+    public func observeHistory(limit: Int) -> AsyncThrowingStream<[HistoryRecord], Error> {
+        observe { db in
+            try HistoryRecord.order(Column("date").desc).limit(limit).fetchAll(db)
+        }
+    }
+
+    /// 实时观测“稍后再看”列表变更（按加入时间倒序）。
+    public func observeWatchLater() -> AsyncThrowingStream<[WatchLaterRecord], Error> {
+        observe { db in
+            try WatchLaterRecord.order(Column("date").desc).fetchAll(db)
+        }
+    }
+
+    /// 实时观测本地收藏列表变更（按收藏时间倒序）。
+    public func observeLocalFavorites() -> AsyncThrowingStream<[LocalFavoriteRecord], Error> {
+        observe { db in
+            try LocalFavoriteRecord.order(Column("date").desc).fetchAll(db)
+        }
+    }
+
+    /// 将 GRDB ValueObservation 封装为标准 Swift Concurrency AsyncThrowingStream，
+    /// 使上层 UI 模块无需直接依赖 GRDB，并在消费任务取消时自动停止数据库监听。
+    private func observe<T: Sendable>(
+        _ fetch: @escaping @Sendable (Database) throws -> T
+    ) -> AsyncThrowingStream<T, Error> {
+        let dbWriter = dbQueue.writer
+        return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            // 必须以与 DatabasePool.qos (.userInitiated) 一致的优先级运行并归还连接池信号量，
+            // 避免 Pool.swift 中 DispatchSemaphore 因低优先级线程释放信号量触发优先级反转告警。
+            let task = Task.detached(priority: .userInitiated) {
+                let observation = ValueObservation.tracking(fetch)
+                do {
+                    for try await value in observation.values(
+                        in: dbWriter,
+                        scheduling: .async(onQueue: .global(qos: .userInitiated)),
+                        bufferingPolicy: .bufferingNewest(1)
+                    ) {
+                        guard !Task.isCancelled else { break }
+                        continuation.yield(value)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
         }
     }
 }

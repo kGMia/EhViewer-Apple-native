@@ -1,3 +1,9 @@
 "暂停下载" = "Pause Download";
+"继续下载" = "Resume Download";
+"暂停或继续下载" = "Pause or Resume Download";
+"已暂停" = "Paused";
+"正在下载" = "Downloading";
+"下载完成" = "Completed";
+"下载失败" = "Failed";
 "打开下载页" = "Open Downloads";
 "%lld/%lld 页" = "%lld/%lld pages";

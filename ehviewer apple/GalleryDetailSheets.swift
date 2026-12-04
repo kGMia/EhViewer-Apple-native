@@ -21,14 +21,30 @@ import UIKit
 struct FlowLayout: Layout {
     var spacing: CGFloat = 4
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let result = layout(in: proposal.width ?? 300, subviews: subviews)
-        return result.size
+    struct Cache {
+        var width: CGFloat = -1
+        var items: [(offset: CGPoint, size: CGSize)] = []
+        var size: CGSize = .zero
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let result = layout(in: bounds.width, subviews: subviews)
-        for (index, item) in result.items.enumerated() {
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.width = -1
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let width = max(proposal.width ?? 300, 1)
+        ensureLayout(in: width, subviews: subviews, cache: &cache)
+        return cache.size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let width = max(bounds.width, 1)
+        ensureLayout(in: width, subviews: subviews, cache: &cache)
+        for (index, item) in cache.items.enumerated() where index < subviews.count {
             subviews[index].place(
                 at: CGPoint(x: bounds.minX + item.offset.x, y: bounds.minY + item.offset.y),
                 proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
@@ -36,9 +52,11 @@ struct FlowLayout: Layout {
         }
     }
 
-    private func layout(in width: CGFloat, subviews: Subviews) -> (items: [(offset: CGPoint, size: CGSize)], size: CGSize) {
-        let availableWidth = max(width, 1)
-        let subviewProposal = ProposedViewSize(width: availableWidth, height: nil)
+    private func ensureLayout(in width: CGFloat, subviews: Subviews, cache: inout Cache) {
+        if abs(cache.width - width) < 0.5, cache.items.count == subviews.count {
+            return
+        }
+        let subviewProposal = ProposedViewSize(width: width, height: nil)
         var items: [(offset: CGPoint, size: CGSize)] = []
         items.reserveCapacity(subviews.count)
         var x: CGFloat = 0
@@ -48,8 +66,8 @@ struct FlowLayout: Layout {
 
         for subview in subviews {
             let measured = subview.sizeThatFits(subviewProposal)
-            let clampedSize = CGSize(width: min(measured.width, availableWidth), height: measured.height)
-            if x + clampedSize.width > availableWidth, x > 0 {
+            let clampedSize = CGSize(width: min(measured.width, width), height: measured.height)
+            if x + clampedSize.width > width, x > 0 {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
@@ -60,7 +78,9 @@ struct FlowLayout: Layout {
             x += clampedSize.width + spacing
         }
 
-        return (items, CGSize(width: min(maxWidth, availableWidth), height: y + rowHeight))
+        cache.width = width
+        cache.items = items
+        cache.size = CGSize(width: min(maxWidth, width), height: y + rowHeight)
     }
 }
 
@@ -78,84 +98,62 @@ struct AddGalleryTagsSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 7) {
-                Image(systemName: "tag.badge.plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 22, height: 22, alignment: .center)
-                Text("新增标签")
-                    .font(.title3.bold())
-            }
-
-            Text("请输入 namespace:tag；多个标签以逗号分隔。标签会提交至当前 EH 站点。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            VStack(alignment: .leading, spacing: 7) {
-                Label("标签", systemImage: "number")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                TextField(
-                    "例如 female:glasses, language:chinese",
-                    text: $text,
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .lineLimit(2...3)
-                .focused($isTextFocused)
-                .onSubmit {
-                    if canSubmit { onSubmit() }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(
-                        isTextFocused
-                            ? Color.accentColor.opacity(0.72)
-                            : Color.secondary.opacity(0.2),
-                        lineWidth: isTextFocused ? 1.5 : 1
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(
+                        "例如 female:glasses, language:chinese",
+                        text: $text,
+                        axis: .vertical
                     )
-            }
-            .animation(.easeOut(duration: 0.16), value: isTextFocused)
-
-            HStack(spacing: 10) {
-                if isSubmitting {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在提交…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    .lineLimit(2...4)
+                    .focused($isTextFocused)
+                    .onSubmit {
+                        if canSubmit { onSubmit() }
+                    }
+                } header: {
+                    Label("标签", systemImage: "number")
+                } footer: {
+                    Text("请输入 namespace:tag；多个标签以逗号分隔。标签会提交至当前 EH 站点。")
                 }
 
-                Spacer()
-
-                Button("取消", action: onCancel)
-                    .buttonStyle(.bordered)
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(isSubmitting)
-
-                Button(action: onSubmit) {
-                    if isSubmitting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text("提交")
+                if isSubmitting {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在提交…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canSubmit)
+            }
+            #if os(macOS)
+            .formStyle(.grouped)
+            #endif
+            .navigationTitle("新增标签")
+            .centeredSecondaryNavigationTitle()
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                        .disabled(isSubmitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("提交", action: onSubmit)
+                        .adaptiveGlassButton(prominent: true)
+                        .disabled(!canSubmit)
+                }
             }
         }
-        .padding(18)
         #if os(macOS)
-        .frame(minWidth: 420, idealWidth: 480)
+        .frame(minWidth: 420, idealWidth: 480, minHeight: 240, idealHeight: 280)
         #else
-        .frame(maxWidth: 520)
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
         #endif
         .adaptiveDismissalConfirmation("放弃未提交的标签？", shouldPresent: canSubmit) {
             Button("放弃", role: .destructive, action: onCancel)
@@ -174,44 +172,102 @@ struct RatingSheet: View {
     @State private var selectedRating: Float = 2.5
 
     var body: some View {
-        VStack(spacing: 20) {
-            Text("评分")
-                .font(.headline)
+        NavigationStack {
+            VStack(spacing: 22) {
+                VStack(spacing: 10) {
+                    starBar
+                        .frame(height: 48)
+                        .padding(.horizontal, 12)
 
+                    Text(String(format: "%.1f / 5.0", selectedRating))
+                        .font(.title2.bold().monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { Double(selectedRating) },
+                        set: { newValue in
+                            let snapped = Float((newValue * 2).rounded() / 2)
+                            if snapped != selectedRating {
+                                selectedRating = snapped
+                                Haptics.select()
+                            }
+                        }
+                    ),
+                    in: 0.5...5.0,
+                    step: 0.5
+                )
+                .tint(.orange)
+                .padding(.horizontal, 24)
+                .accessibilityLabel("画廊评分")
+                .accessibilityValue(String(format: "%.1f 星", selectedRating))
+
+                Text("点击星星左/右半边、左右滑动或拖动滑块可精确选择半星评分。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("评分")
+            .centeredSecondaryNavigationTitle()
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确定") {
+                        Haptics.success()
+                        onRate(selectedRating)
+                        dismiss()
+                    }
+                    .adaptiveGlassButton(prominent: true)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 360, idealWidth: 400, minHeight: 240, idealHeight: 260)
+        #else
+        .presentationDetents([.height(290), .medium])
+        .presentationDragIndicator(.visible)
+        #endif
+        .onAppear {
+            let clamped = min(max(currentRating, 0.5), 5.0)
+            selectedRating = (clamped * 2).rounded() / 2
+        }
+    }
+
+    private var starBar: some View {
+        GeometryReader { proxy in
             HStack(spacing: 8) {
-                ForEach(0..<5) { i in
+                ForEach(0..<5, id: \.self) { i in
                     Image(systemName: starIcon(index: i))
-                        .font(.title)
+                        .font(.largeTitle)
                         .foregroundStyle(.orange)
-                        .onTapGesture {
-                            selectedRating = Float(i) + 1.0
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let width = max(proxy.size.width, 1)
+                        let ratio = min(max(value.location.x / width, 0), 1)
+                        let halfSteps = max(1, min(10, Int((ratio * 10).rounded(.up))))
+                        let nextRating = Float(halfSteps) * 0.5
+                        if nextRating != selectedRating {
+                            selectedRating = nextRating
                             Haptics.select()
                         }
-                }
-            }
-
-            Text(String(format: "%.1f", selectedRating))
-                .font(.title2.bold())
-                .monospacedDigit()
-
-            HStack(spacing: 16) {
-                Button("取消") {
-                    dismiss()
-                }
-                .buttonStyle(.bordered)
-
-                Button("确定") {
-                    Haptics.success()
-                    onRate(selectedRating)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-            }
+                    }
+            )
         }
-        .padding()
-        .onAppear {
-            selectedRating = max(0.5, currentRating)
-        }
+        .frame(maxWidth: 260)
     }
 
     private func starIcon(index: Int) -> String {
@@ -418,59 +474,151 @@ struct FavoriteSlotPicker: View {
     /// 是否显示本地收藏选项 (对齐 Android: slot -1 = 本地收藏)
     var showLocalOption: Bool = true
 
+    #if os(macOS)
+    @State private var selectedSlot: Int?
+    #endif
+
+    private var defaultSlot: Int {
+        AppSettings.shared.defaultFavSlot
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                // 本地收藏 (对齐 Android FAV_CAT_LOCAL = -1)
+            #if os(macOS)
+            List(selection: $selectedSlot) {
                 if showLocalOption {
-                    Button {
-                        onSelect(-1)
-                    } label: {
-                        HStack {
-                            Image(systemName: "internaldrive")
-                                .foregroundStyle(.secondary)
-                            Text("本地收藏")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                        }
+                    Section("本地") {
+                        slotRowLabel(
+                            title: AppLocalization.localized("本地收藏"),
+                            systemImage: "internaldrive",
+                            iconColor: .secondary,
+                            count: 0,
+                            isDefault: defaultSlot == -1
+                        )
+                        .tag(-1)
                     }
                 }
 
-                // 云端收藏 0-9 (对齐 Android favCatArray)
-                ForEach(0..<10) { slot in
-                    Button {
-                        onSelect(slot)
-                    } label: {
-                        HStack {
-                            Image(systemName: "heart.fill")
-                                .foregroundStyle(favSlotColor(slot))
-                            Text(AppSettings.shared.favCatName(slot))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            let count = AppSettings.shared.favCount(slot)
-                            if count > 0 {
-                                Text("\(count)")
-                                    .foregroundStyle(.secondary)
-                                    .font(.subheadline)
-                            }
-                        }
+                Section {
+                    ForEach(0..<10, id: \.self) { slot in
+                        slotRowLabel(
+                            title: AppSettings.shared.favCatName(slot),
+                            systemImage: "heart.fill",
+                            iconColor: favSlotColor(slot),
+                            count: AppSettings.shared.favCount(slot),
+                            isDefault: defaultSlot == slot
+                        )
+                        .tag(slot)
                     }
+                } header: {
+                    Text("云端收藏夹")
+                } footer: {
+                    Text("长按画廊收藏按钮可随时打开此菜单；可在设置中指定默认收藏夹。")
                 }
+            }
+            .listStyle(.inset)
+            .onChange(of: selectedSlot) { _, newValue in
+                guard let slot = newValue else { return }
+                onSelect(slot)
             }
             .navigationTitle("选择收藏夹")
-            .centeredSecondaryNavigationTitle()
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { onCancel() }
+                    Button("取消", role: .cancel, action: onCancel)
+                        .keyboardShortcut(.cancelAction)
                 }
             }
+            #else
+            List {
+                if showLocalOption {
+                    Section("本地") {
+                        Button {
+                            onSelect(-1)
+                        } label: {
+                            slotRowLabel(
+                                title: AppLocalization.localized("本地收藏"),
+                                systemImage: "internaldrive",
+                                iconColor: .secondary,
+                                count: 0,
+                                isDefault: defaultSlot == -1
+                            )
+                        }
+                        .tint(.primary)
+                    }
+                }
+
+                Section {
+                    ForEach(0..<10, id: \.self) { slot in
+                        Button {
+                            onSelect(slot)
+                        } label: {
+                            slotRowLabel(
+                                title: AppSettings.shared.favCatName(slot),
+                                systemImage: "heart.fill",
+                                iconColor: favSlotColor(slot),
+                                count: AppSettings.shared.favCount(slot),
+                                isDefault: defaultSlot == slot
+                            )
+                        }
+                        .tint(.primary)
+                    }
+                } header: {
+                    Text("云端收藏夹")
+                } footer: {
+                    Text("长按画廊收藏按钮可随时打开此菜单；可在设置中指定默认收藏夹。")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("选择收藏夹")
+            .centeredSecondaryNavigationTitle()
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", role: .cancel, action: onCancel)
+                }
+            }
+            #endif
         }
         #if os(macOS)
-        .frame(minWidth: 420, idealWidth: 480, minHeight: 420, idealHeight: 520)
+        .frame(minWidth: 360, idealWidth: 420, minHeight: 420, idealHeight: 500)
+        #else
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         #endif
+    }
+
+    private func slotRowLabel(
+        title: String,
+        systemImage: String,
+        iconColor: Color,
+        count: Int,
+        isDefault: Bool
+    ) -> some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                if isDefault {
+                    Text("默认")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                }
+                if count > 0 {
+                    Text(count.formatted())
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } label: {
+            Label {
+                Text(title)
+                    .foregroundStyle(.primary)
+            } icon: {
+                Image(systemName: systemImage)
+                    .foregroundStyle(iconColor)
+            }
+        }
     }
 
     static func favSlotColor(_ slot: Int) -> Color {

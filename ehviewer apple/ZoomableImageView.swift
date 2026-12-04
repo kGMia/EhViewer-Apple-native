@@ -635,6 +635,7 @@ struct ZoomableImageView: NSViewRepresentable {
     let scaleMode: ScaleMode
     let startPosition: StartPosition
     var allowsHorizontalScrollAtMinZoom: Bool = false
+    var backgroundColor: NSColor = .black
     var onSingleTap: ((CGPoint, CGSize) -> Void)?
     var onZoomChanged: ((Bool) -> Void)?
     var pageSwipeAnimationEnabled: Bool = true
@@ -643,6 +644,22 @@ struct ZoomableImageView: NSViewRepresentable {
     var onSwipeLeft: (() -> Void)?
     var onSwipeRight: (() -> Void)?
     var onLongPress: ((NSPoint, NSView) -> Void)? = nil
+
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    private static func resolvedOpaqueSRGBCGColor(_ color: NSColor) -> CGColor {
+        guard let srgb = color.usingColorSpace(.sRGB) else {
+            return CGColor(colorSpace: srgbSpace, components: [0, 0, 0, 1]) ?? NSColor.black.cgColor
+        }
+        let a = max(0, min(1, srgb.alphaComponent))
+        let components: [CGFloat] = [
+            srgb.redComponent * a,
+            srgb.greenComponent * a,
+            srgb.blueComponent * a,
+            1.0
+        ]
+        return CGColor(colorSpace: srgbSpace, components: components) ?? NSColor.black.cgColor
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -656,20 +673,35 @@ struct ZoomableImageView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView(frame: .zero)
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
+        scrollView.wantsLayer = true
+        scrollView.contentView.wantsLayer = true
+        // 禁止 AppKit 自动把 NSScrollView 与窗口标题栏边缘效果耦合，彻底消除窗口模式翻页时标题栏闪烁。
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
         scrollView.allowsMagnification = true
         scrollView.minMagnification = 1.0
         scrollView.maxMagnification = 5.0
-        scrollView.backgroundColor = .black
+        // 保持透明以透出底层统一的 SwiftUI ambientBackground，使 macOS 与 iOS 共享完全一致的柔和氛围色渐变。
+        scrollView.drawsBackground = false
+        scrollView.contentView.drawsBackground = false
+        scrollView.layer?.isOpaque = false
+        scrollView.layer?.backgroundColor = nil
+        scrollView.contentView.layer?.isOpaque = false
+        scrollView.contentView.layer?.backgroundColor = nil
         // 启用直接触摸与触控板事件，适配带触控屏的 MacBook Pro (ProLED XDR)
         scrollView.allowedTouchTypes = [.direct, .indirect]
 
         let imageView = NSImageView(image: image)
+        imageView.wantsLayer = true
+        imageView.layerContentsRedrawPolicy = .onSetNeedsDisplay
         // The frame below is the target display size. `.scaleNone` keeps
         // drawing the bitmap at its original size and makes "Fit" overflow.
         imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.animates = true
+        imageView.animates = image.isAnimatedPlatformImage
         scrollView.documentView = imageView
         context.coordinator.imageView = imageView
         context.coordinator.scrollView = scrollView
@@ -726,11 +758,17 @@ struct ZoomableImageView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let imageView = scrollView.documentView as? NSImageView else { return }
-        let needsLayout = imageView.image !== image || context.coordinator.scaleMode != scaleMode
-        if imageView.image !== image {
+        let imageChanged = imageView.image !== image
+        let needsLayout = imageChanged || context.coordinator.scaleMode != scaleMode
+        if imageChanged {
+            imageView.layer?.contents = nil
             imageView.image = image
-            imageView.animates = true
+            imageView.animates = image.isAnimatedPlatformImage
             scrollView.magnification = 1.0
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            imageView.setNeedsDisplay(imageView.bounds)
+            scrollView.contentView.setNeedsDisplay(scrollView.contentView.bounds)
         }
         context.coordinator.scaleMode = scaleMode
         context.coordinator.onSingleTap = onSingleTap
@@ -741,6 +779,8 @@ struct ZoomableImageView: NSViewRepresentable {
         if needsLayout {
             Self.layoutImageStatic(in: scrollView, imageView: imageView, scaleMode: scaleMode)
             context.coordinator.lastViewSize = scrollView.contentView.bounds.size
+            imageView.setNeedsDisplay(imageView.bounds)
+            scrollView.contentView.setNeedsDisplay(scrollView.contentView.bounds)
         }
     }
 
@@ -794,6 +834,7 @@ struct ZoomableImageView: NSViewRepresentable {
         var onLongPress: ((NSPoint, NSView) -> Void)?
         var scaleMode: ScaleMode = .fit
         var lastViewSize: CGSize = .zero
+        var lastBackgroundCGColor: CGColor?
         private var didTriggerSwipeInCurrentPan = false
 
         init(
@@ -834,16 +875,19 @@ struct ZoomableImageView: NSViewRepresentable {
 
         @objc func handleDoubleTap(_ gesture: NSClickGestureRecognizer) {
             guard let scrollView else { return }
+            let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             if scrollView.magnification > 1.1 {
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.3
+                    ctx.duration = 0.28
+                    ctx.timingFunction = timing
                     scrollView.animator().magnification = 1.0
                 }
                 onZoomChanged?(false)
             } else {
                 let point = gesture.location(in: scrollView.documentView)
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.3
+                    ctx.duration = 0.28
+                    ctx.timingFunction = timing
                     scrollView.animator().setMagnification(2.5, centeredAt: point)
                 }
                 onZoomChanged?(true)

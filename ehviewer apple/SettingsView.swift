@@ -24,11 +24,17 @@ import UIKit
 
 struct SettingsView: View {
     @State private var vm = SettingsViewModel()
+    @State private var iCloudSync = ICloudSyncManager.shared
+    @State private var showICloudFolderPicker = false
     @State private var settingsRevision = 0
     @State private var newBlockedTag = ""
     @State private var informationSheet: InformationSheet?
     @State private var showGalleryUpdates = false
     @State private var showImageQuota = false
+    @AppStorage("reader_adaptive_double_page") private var readerAdaptiveDoublePage = true
+    @AppStorage("reader_filter_preset") private var readerFilterPresetRaw = ReaderFilterPreset.none.rawValue
+    @AppStorage("reader_filter_intensity") private var readerFilterIntensity = 0.65
+    @AppStorage("reader_filter_contrast") private var readerFilterContrast = 1.0
     @Environment(\.openURL) private var openURL
 
     private enum InformationSheet: String, Identifiable {
@@ -98,9 +104,9 @@ struct SettingsView: View {
                     }
                 }
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭", systemImage: "xmark") { informationSheet = nil }
-                            .labelStyle(.iconOnly)
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { informationSheet = nil }
+                            .adaptiveGlassButton(prominent: true)
                     }
                 }
             }
@@ -123,6 +129,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var settingsSections: some View {
             accountSection
+            iCloudSyncSection
             siteSection
             filterSection
             displaySection
@@ -192,6 +199,96 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $vm.showLogin) {
             LoginView()
+        }
+    }
+
+    // MARK: - iCloud Sync
+
+    private var iCloudSyncSection: some View {
+        Section {
+            Toggle(isOn: $iCloudSync.isEnabled) {
+                Label("iCloud 云盘同步", systemImage: "icloud")
+            }
+
+            if iCloudSync.isEnabled {
+                HStack {
+                    Text("同步文件夹")
+                    Spacer()
+                    Text(iCloudSync.syncFolderName ?? AppLocalization.localized("未选择"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Button(iCloudSync.hasSyncFolder ? "更改…" : "选择…") {
+                        showICloudFolderPicker = true
+                    }
+                    #if os(macOS)
+                    .buttonStyle(.link)
+                    #else
+                    .buttonStyle(.borderless)
+                    #endif
+                    .fileImporter(
+                        isPresented: $showICloudFolderPicker,
+                        allowedContentTypes: [.folder],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let url = urls.first {
+                            iCloudSync.setSyncFolder(url)
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("同步状态")
+                    Spacer()
+                    if iCloudSync.isSyncing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text(iCloudSync.statusText)
+                            .font(.caption)
+                            .foregroundStyle(iCloudStatusColor)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+
+                if let summary = iCloudSync.lastSummary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Toggle("偏好设置与屏蔽标签", isOn: $iCloudSync.syncSettings)
+                Toggle("阅读历史与阅读进度", isOn: $iCloudSync.syncHistoryAndProgress)
+                Toggle("本地收藏与稍后再看", isOn: $iCloudSync.syncFavoritesAndWatchLater)
+                Toggle("快捷搜索、书签与过滤器", isOn: $iCloudSync.syncQuickSearchesAndFilters)
+
+                Button {
+                    Task { await iCloudSync.syncNow() }
+                } label: {
+                    Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(iCloudSync.isSyncing || !iCloudSync.hasSyncFolder)
+
+                if iCloudSync.hasSyncFolder {
+                    Button("解除同步文件夹", role: .destructive) {
+                        iCloudSync.clearSyncFolder()
+                    }
+                }
+            }
+        } header: {
+            Text("iCloud")
+        } footer: {
+            Text("无需付费开发者 iCloud 权限：在 iPhone、iPad 与 Mac 上选择 iCloud 云盘中的同一个文件夹即可自动同步设置与本地记录；登录 Cookie 与离线下载图片仅保存在本机。")
+        }
+    }
+
+    private var iCloudStatusColor: Color {
+        switch iCloudSync.status {
+        case .succeeded: return .green
+        case .needsFolder, .failed: return .orange
+        case .idle, .syncing: return .secondary
         }
     }
 
@@ -327,6 +424,12 @@ struct SettingsView: View {
             NavigationLink("默认搜索分类") {
                 defaultCategoriesView
             }
+            NavigationLink("排除的标签命名空间") {
+                excludedNamespacesView
+            }
+            NavigationLink("排除的语言") {
+                excludedLanguagesView
+            }
         }
     }
 
@@ -334,7 +437,7 @@ struct SettingsView: View {
 
     private var networkSection: some View {
         Section("网络") {
-            Text("网络请求遵循 macOS 的系统 DNS、代理与 VPN 设置。连接失败时会自动尝试内置地址回退。")
+            Text("网络请求遵循 \(currentPlatformDescription) 的系统 DNS、代理与 VPN 设置。连接失败时会自动尝试内置地址回退。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             
@@ -459,16 +562,18 @@ struct SettingsView: View {
 
     // MARK: - Reading
 
+    private var activeReaderFilterPreset: ReaderFilterPreset {
+        ReaderFilterPreset(rawValue: readerFilterPresetRaw) ?? .none
+    }
+
     private var readingSection: some View {
         Section("阅读") {
-            // 阅读方向 (对齐 Android Settings.KEY_READING_DIRECTION)
             Picker("阅读方向", selection: settingBinding(\.readingDirection)) {
-                Text("左→右").tag(0)
-                Text("右→左").tag(1)
-                Text("上→下").tag(2)
+                Text("从左到右").tag(0)
+                Text("从右到左").tag(1)
+                Text("从上到下").tag(2)
             }
 
-            // 页面缩放 (对齐 Android Settings.KEY_PAGE_SCALING)
             Picker("页面缩放", selection: settingBinding(\.pageScaling)) {
                 Text("原始大小").tag(0)
                 Text("适应宽度").tag(1)
@@ -477,7 +582,55 @@ struct SettingsView: View {
                 Text("固定缩放").tag(4)
             }
 
-            // 起始位置 (对齐 Android Settings.KEY_START_POSITION)
+            Picker("双页策略", selection: $readerAdaptiveDoublePage) {
+                Text("自适应（宽图优化）").tag(true)
+                Text("传统并排").tag(false)
+            }
+
+            Picker("阅读背景", selection: settingBinding(\.readerBackgroundMode)) {
+                ForEach(ReaderBackgroundMode.allCases, id: \.rawValue) { mode in
+                    Text(mode.label).tag(mode.rawValue)
+                }
+            }
+
+            Picker("阅读滤镜", selection: $readerFilterPresetRaw) {
+                ForEach(ReaderFilterPreset.allCases, id: \.rawValue) { preset in
+                    Label(preset.label, systemImage: preset.icon).tag(preset.rawValue)
+                }
+            }
+
+            if activeReaderFilterPreset.supportsIntensity {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("滤镜强度")
+                        Spacer()
+                        Text("\(Int((readerFilterIntensity * 100).rounded()))%")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: $readerFilterIntensity, in: 0.2...1.0, step: 0.05)
+                }
+            }
+
+            if activeReaderFilterPreset != .none || abs(readerFilterContrast - 1.0) >= 0.01 {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("画面对比度")
+                        Spacer()
+                        Text("\(Int((readerFilterContrast * 100).rounded()))%")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: $readerFilterContrast, in: 0.8...1.3, step: 0.05)
+                }
+
+                Button("恢复原图滤镜") {
+                    readerFilterPresetRaw = ReaderFilterPreset.none.rawValue
+                    readerFilterIntensity = 0.65
+                    readerFilterContrast = 1.0
+                }
+            }
+
             Picker("起始位置", selection: settingBinding(\.startPosition)) {
                 Text("左上").tag(0)
                 Text("右上").tag(1)
@@ -486,40 +639,47 @@ struct SettingsView: View {
                 Text("居中").tag(4)
             }
 
-            // 屏幕旋转 (对齐 Android Settings.KEY_SCREEN_ROTATION)
+            Stepper("预加载页数: \(vm.preloadImage)", value: $vm.preloadImage, in: 1...10)
+
+            #if os(iOS)
+            Toggle("显示系统状态栏", isOn: Binding(
+                get: {
+                    _ = settingsRevision
+                    return AppSettings.shared.showClock || AppSettings.shared.showBattery
+                },
+                set: { value in
+                    AppSettings.shared.showClock = value
+                    AppSettings.shared.showBattery = value
+                    settingsRevision &+= 1
+                }
+            ))
+            #else
+            Toggle("全屏阅读", isOn: settingBinding(\.readingFullscreen))
+            Toggle("显示时钟", isOn: settingBinding(\.showClock))
+            #endif
+
+            Toggle("显示浮动页码", isOn: settingBinding(\.showProgress))
+            Toggle("纵向页面间距", isOn: settingBinding(\.showPageInterval))
+
             #if os(iOS)
             Picker("屏幕旋转", selection: Binding(
-                get: { AppSettings.shared.screenRotation },
+                get: {
+                    _ = settingsRevision
+                    return AppSettings.shared.screenRotation
+                },
                 set: { newValue in
                     AppSettings.shared.screenRotation = newValue
-                    // 立即应用旋转设置
-                    #if os(iOS)
+                    settingsRevision &+= 1
                     applyScreenRotation(newValue)
-                    #endif
                 }
             )) {
                 Text("跟随系统").tag(0)
                 Text("竖屏锁定").tag(1)
                 Text("横屏锁定").tag(2)
             }
-            #endif
-
-            Stepper("预加载页数: \(vm.preloadImage)", value: $vm.preloadImage, in: 1...10)
 
             Toggle("保持屏幕常亮", isOn: settingBinding(\.keepScreenOn))
 
-            Toggle("全屏阅读", isOn: settingBinding(\.readingFullscreen))
-
-            Toggle("显示时钟", isOn: settingBinding(\.showClock))
-
-            Toggle("显示进度", isOn: settingBinding(\.showProgress))
-
-            Toggle("显示电量", isOn: settingBinding(\.showBattery))
-
-            Toggle("显示页间距", isOn: settingBinding(\.showPageInterval))
-
-            // 自定义亮度 (对齐 Android Settings.KEY_CUSTOM_SCREEN_LIGHTNESS)
-            #if os(iOS)
             Toggle("自定义亮度", isOn: settingBinding(\.customScreenLightness))
 
             if AppSettings.shared.customScreenLightness {
@@ -532,9 +692,7 @@ struct SettingsView: View {
             }
             #endif
 
-            // 自动翻页间隔 (对齐 Android Settings.KEY_AUTO_PAGE_INTERVAL)
-            Stepper("自动翻页间隔: \(vm.autoPageInterval)s", value: $vm.autoPageInterval, in: 1...60)
-
+            Stepper("自动翻页间隔: \(vm.autoPageInterval) 秒", value: $vm.autoPageInterval, in: 1...60)
         }
     }
 
@@ -1184,16 +1342,16 @@ SOFTWARE.
 
     private var defaultCategoriesView: some View {
         let allCategories: [(String, Int)] = [
-            ("同人志 (Doujinshi)", 1),
-            ("漫画 (Manga)", 2),
-            ("画师CG (Artist CG)", 4),
-            ("游戏CG (Game CG)", 8),
-            ("欧美 (Western)", 512),
-            ("非H (Non-H)", 256),
-            ("图集 (Image Set)", 16),
-            ("Cosplay", 32),
-            ("亚洲 (Asian Porn)", 64),
-            ("杂项 (Misc)", 128),
+            ("同人志 (Doujinshi)", 0x2),
+            ("漫画 (Manga)", 0x4),
+            ("画师CG (Artist CG)", 0x8),
+            ("游戏CG (Game CG)", 0x10),
+            ("欧美 (Western)", 0x200),
+            ("非H (Non-H)", 0x100),
+            ("图集 (Image Set)", 0x20),
+            ("Cosplay", 0x40),
+            ("亚洲 (Asian Porn)", 0x80),
+            ("杂项 (Misc)", 0x1),
         ]
 
         return List {

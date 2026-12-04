@@ -197,7 +197,7 @@ struct GalleryCommentsView: View {
                     }
                 }
                 .padding(5)
-                .glassEffect(.regular, in: .capsule)
+                .adaptiveGlassSurface(in: Capsule())
                 .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
 
                 if let onClose {
@@ -208,7 +208,7 @@ struct GalleryCommentsView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
+                    .adaptiveGlassSurface(in: Circle(), interactive: true)
                     .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                     .keyboardShortcut(.cancelAction)
                     .help("关闭")
@@ -304,7 +304,7 @@ struct GalleryCommentsView: View {
                                     .font(.caption)
                             }
                         }
-                        .buttonStyle(.bordered)
+                        .adaptiveGlassButton()
                         .controlSize(.small)
                         .disabled(vm.isVoting(comment.id))
                     }
@@ -327,7 +327,7 @@ struct GalleryCommentsView: View {
                                     .font(.caption)
                             }
                         }
-                        .buttonStyle(.bordered)
+                        .adaptiveGlassButton()
                         .controlSize(.small)
                         .disabled(vm.isVoting(comment.id))
                     }

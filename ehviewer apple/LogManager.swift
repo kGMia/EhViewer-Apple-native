@@ -7,7 +7,12 @@
 //
 
 import Foundation
+import os
 import os.log
+import OSLog
+#if canImport(MetricKit)
+import MetricKit
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -47,20 +52,61 @@ nonisolated public final class LogManager: Sendable {
     private let maxFileSize: Int = 2 * 1024 * 1024
     /// 最多保留日志文件数
     private let maxFileCount: Int = 5
+    /// 最多保留 MetricKit 诊断报告数
+    private let maxDiagnosticFileCount: Int = 10
 
+    /// 动态 Subsystem (对齐 Bundle Identifier)
+    private let subsystem: String
     /// OSLog 分类
-    private let osLogger = Logger(subsystem: "Stellatrix.ehviewer-apple", category: "App")
+    private let osLogger: Logger
+
+    /// 线程安全复用的 ISO8601 格式器
+    private static let iso8601Style = Date.ISO8601FormatStyle()
 
     /// 串行队列, 保证文件写入线程安全
     private let queue = DispatchQueue(label: "com.ehviewer.log", qos: .utility)
 
+    #if canImport(MetricKit)
+    private let diagnosticsSubscriberState = OSAllocatedUnfairLock<(started: Bool, subscriber: (any Sendable)?)>(
+        initialState: (false, nil)
+    )
+    #endif
+
     private init() {
+        let resolvedSubsystem = Bundle.main.bundleIdentifier ?? "kgmia.ehviewer-apple"
+        subsystem = resolvedSubsystem
+        osLogger = Logger(subsystem: resolvedSubsystem, category: "App")
+
         let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         logDirectory = cacheDir.appendingPathComponent("logs")
         currentLogFile = logDirectory.appendingPathComponent("ehviewer.log")
 
         // 确保目录存在
         try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+        startDiagnosticsSubscriber()
+    }
+
+    /// 启动 MetricKit 诊断订阅器 (捕获挂起、CPU/磁盘异常与崩溃报告)
+    public func startDiagnosticsSubscriber() {
+        #if canImport(MetricKit)
+        if #available(iOS 14.0, macOS 12.0, *) {
+            let newSubscriber: MetricKitDiagnosticsSubscriber? = diagnosticsSubscriberState.withLock { state in
+                guard !state.started else { return nil }
+                state.started = true
+                let subscriber = MetricKitDiagnosticsSubscriber(
+                    logDirectory: logDirectory,
+                    queue: queue,
+                    maxDiagnosticFileCount: maxDiagnosticFileCount,
+                    logger: osLogger
+                )
+                state.subscriber = subscriber
+                return subscriber
+            }
+            if let newSubscriber {
+                MXMetricManager.shared.add(newSubscriber)
+            }
+        }
+        #endif
     }
 
     // MARK: - 公共 API
@@ -101,33 +147,26 @@ nonisolated public final class LogManager: Sendable {
 
     /// 获取所有日志文件 URL (用于导出)
     public func allLogFiles() -> [URL] {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: logDirectory, includingPropertiesForKeys: [.contentModificationDateKey]) else {
-            return []
-        }
-        return files
-            .filter { $0.pathExtension == "log" }
-            .sorted { (a, b) in
-                let dateA = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                let dateB = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                return dateA > dateB
-            }
+        Self.sortedFiles(in: logDirectory) { $0.pathExtension == "log" }
     }
 
     /// 将所有日志合并为一个临时文件 (用于 ShareSheet 导出)
     public func exportCombinedLog() -> URL? {
         let files = allLogFiles()
-        guard !files.isEmpty else { return nil }
+        let osLogEntries = recentOSLogEntries()
+        let diagnosticFiles = allDiagnosticFiles()
+        guard !files.isEmpty || !osLogEntries.isEmpty || !diagnosticFiles.isEmpty else { return nil }
 
         let exportURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ehviewer_logs_\(dateStamp()).log")
+            .appendingPathComponent("ehviewer_logs_\(Self.makeDateStamp()).log")
 
         var combined = """
         ═══════════════════════════════════════
         EhViewer Apple — 诊断日志
-        导出时间: \(ISO8601DateFormatter().string(from: Date()))
+        导出时间: \(Date().formatted(Self.iso8601Style))
         系统: \(systemInfo())
         App 版本: \(appVersion())
+        Subsystem: \(subsystem)
         ═══════════════════════════════════════\n\n
         """
 
@@ -139,16 +178,31 @@ nonisolated public final class LogManager: Sendable {
             }
         }
 
+        if !osLogEntries.isEmpty {
+            combined += "── OSLog (最近 24 小时) ──\n"
+            combined += osLogEntries.joined(separator: "\n")
+            combined += "\n\n"
+        }
+
+        for file in diagnosticFiles.reversed() {
+            if let content = try? String(contentsOf: file, encoding: .utf8) {
+                combined += "── MetricKit 诊断报告: \(file.lastPathComponent) ──\n"
+                combined += content
+                combined += "\n\n"
+            }
+        }
+
         try? combined.write(to: exportURL, atomically: true, encoding: .utf8)
         return exportURL
     }
 
-    /// 清除所有日志
+    /// 清除所有日志与诊断报告
     public func clearLogs() {
         queue.async { [logDirectory] in
             let fm = FileManager.default
             if let files = try? fm.contentsOfDirectory(at: logDirectory, includingPropertiesForKeys: nil) {
-                for file in files where file.pathExtension == "log" {
+                for file in files where file.pathExtension == "log"
+                    || (file.lastPathComponent.hasPrefix("diagnostics_") && file.pathExtension == "json") {
                     try? fm.removeItem(at: file)
                 }
             }
@@ -170,7 +224,7 @@ nonisolated public final class LogManager: Sendable {
         queue.async { [self] in
             rotateIfNeeded()
 
-            let timestamp = ISO8601DateFormatter().string(from: Date())
+            let timestamp = Date().formatted(Self.iso8601Style)
             let sourceFile = URL(fileURLWithPath: file).lastPathComponent
             let entry = "[\(timestamp)] [\(level.rawValue)] [\(category)] \(message) ← \(sourceFile):\(line)\n"
 
@@ -197,7 +251,7 @@ nonisolated public final class LogManager: Sendable {
               size > maxFileSize else { return }
 
         // 归档: ehviewer.log → ehviewer_20260216_120000.log
-        let archiveName = "ehviewer_\(dateStamp()).log"
+        let archiveName = "ehviewer_\(Self.makeDateStamp()).log"
         let archiveURL = logDirectory.appendingPathComponent(archiveName)
         try? fm.moveItem(at: currentLogFile, to: archiveURL)
 
@@ -216,7 +270,63 @@ nonisolated public final class LogManager: Sendable {
         }
     }
 
-    private func dateStamp() -> String {
+    private func allDiagnosticFiles() -> [URL] {
+        Self.sortedFiles(in: logDirectory) {
+            $0.lastPathComponent.hasPrefix("diagnostics_") && $0.pathExtension == "json"
+        }
+    }
+
+    fileprivate static func sortedFiles(in directory: URL, matching predicate: (URL) -> Bool) -> [URL] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else {
+            return []
+        }
+        return files
+            .filter(predicate)
+            .sorted { a, b in
+                let dateA = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                let dateB = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                return dateA > dateB
+            }
+    }
+
+    private func recentOSLogEntries() -> [String] {
+        guard let store = try? OSLogStore(scope: .currentProcessIdentifier) else {
+            return []
+        }
+        let since = Date(timeIntervalSinceNow: -24 * 60 * 60)
+        let position = store.position(date: since)
+        let predicate = NSPredicate(format: "subsystem == %@", subsystem)
+        guard let entries = try? store.getEntries(at: position, matching: predicate) else {
+            return []
+        }
+
+        var lines: [String] = []
+        for entry in entries {
+            guard let logEntry = entry as? OSLogEntryLog else { continue }
+            let timestamp = logEntry.date.formatted(Self.iso8601Style)
+            let levelLabel = osLogLevelLabel(logEntry.level)
+            lines.append("[\(timestamp)] [\(levelLabel)] [\(logEntry.category)] \(logEntry.composedMessage)")
+        }
+        return lines
+    }
+
+    private func osLogLevelLabel(_ level: OSLogEntryLog.Level) -> String {
+        switch level {
+        case .undefined: return "UNDEFINED"
+        case .debug:     return "DEBUG"
+        case .info:      return "INFO"
+        case .notice:    return "NOTICE"
+        case .error:     return "ERROR"
+        case .fault:     return "FAULT"
+        @unknown default: return "UNKNOWN"
+        }
+    }
+
+    fileprivate static func makeDateStamp() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd_HHmmss"
         return f.string(from: Date())
@@ -237,20 +347,99 @@ nonisolated public final class LogManager: Sendable {
     }
 }
 
+#if canImport(MetricKit)
+@available(iOS 14.0, macOS 12.0, *)
+private nonisolated final class MetricKitDiagnosticsSubscriber: NSObject, MXMetricManagerSubscriber, Sendable {
+    private let logDirectory: URL
+    private let queue: DispatchQueue
+    private let maxDiagnosticFileCount: Int
+    private let logger: Logger
+
+    init(logDirectory: URL, queue: DispatchQueue, maxDiagnosticFileCount: Int, logger: Logger) {
+        self.logDirectory = logDirectory
+        self.queue = queue
+        self.maxDiagnosticFileCount = maxDiagnosticFileCount
+        self.logger = logger
+        super.init()
+    }
+
+    func didReceive(_ payloads: [MXMetricPayload]) {
+        // 仅持久化诊断负载（挂起、CPU/磁盘异常、崩溃）
+    }
+
+    func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        guard !payloads.isEmpty else { return }
+
+        var hangCount = 0
+        var cpuCount = 0
+        var diskCount = 0
+        var crashCount = 0
+        var jsonPayloads: [Data] = []
+        jsonPayloads.reserveCapacity(payloads.count)
+
+        for payload in payloads {
+            hangCount += payload.hangDiagnostics?.count ?? 0
+            cpuCount += payload.cpuExceptionDiagnostics?.count ?? 0
+            diskCount += payload.diskWriteExceptionDiagnostics?.count ?? 0
+            crashCount += payload.crashDiagnostics?.count ?? 0
+            jsonPayloads.append(payload.jsonRepresentation())
+        }
+
+        logger.warning(
+            "MetricKit received diagnostic payloads: hangs=\(hangCount), cpu=\(cpuCount), disk=\(diskCount), crash=\(crashCount)"
+        )
+
+        let directory = logDirectory
+        let limit = maxDiagnosticFileCount
+        let serializedPayloads = jsonPayloads
+        queue.async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let timestamp = LogManager.makeDateStamp()
+            for (index, data) in serializedPayloads.enumerated() {
+                let suffix = serializedPayloads.count > 1 ? "_\(index)" : ""
+                let fileURL = directory.appendingPathComponent("diagnostics_\(timestamp)\(suffix).json")
+                try? data.write(to: fileURL, options: .atomic)
+            }
+
+            let diagnostics = LogManager.sortedFiles(in: directory) {
+                $0.lastPathComponent.hasPrefix("diagnostics_") && $0.pathExtension == "json"
+            }
+            if diagnostics.count > limit {
+                for file in diagnostics.suffix(from: limit) {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+    }
+}
+#endif
+
 // MARK: - 全局便捷函数
 
 /// 全局日志函数 — 替代 print() 使用
-public func Log(_ message: String, level: LogLevel = .info, category: String = "General",
-                file: String = #fileID, line: Int = #line) {
-    LogManager.shared.info(message, category: category, file: file, line: line)
+nonisolated public func Log(_ message: String, level: LogLevel = .info, category: String = "General",
+                            file: String = #fileID, line: Int = #line) {
+    switch level {
+    case .debug:
+        LogManager.shared.debug(message, category: category, file: file, line: line)
+    case .info:
+        LogManager.shared.info(message, category: category, file: file, line: line)
+    case .warning:
+        LogManager.shared.warning(message, category: category, file: file, line: line)
+    case .error:
+        LogManager.shared.error(message, category: category, file: file, line: line)
+    case .fault:
+        LogManager.shared.fault(message, category: category, file: file, line: line)
+    }
 }
 
-public func LogError(_ message: String, category: String = "General",
-                     file: String = #fileID, line: Int = #line) {
+nonisolated public func LogError(_ message: String, category: String = "General",
+                                 file: String = #fileID, line: Int = #line) {
     LogManager.shared.error(message, category: category, file: file, line: line)
 }
 
-public func LogWarning(_ message: String, category: String = "General",
-                       file: String = #fileID, line: Int = #line) {
+nonisolated public func LogWarning(_ message: String, category: String = "General",
+                                   file: String = #fileID, line: Int = #line) {
     LogManager.shared.warning(message, category: category, file: file, line: line)
 }

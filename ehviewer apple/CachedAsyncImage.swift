@@ -13,6 +13,7 @@ import ImageIO
 import AppKit
 #else
 import UIKit
+import ObjectiveC
 #endif
 
 /// 共享连接池，避免每个图片视图各自创建 URLSession。
@@ -22,7 +23,7 @@ private enum ImageSessionProvider {
         config.httpCookieStorage = .shared
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 120
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 8
         config.urlCache = URLCache.shared
         config.requestCachePolicy = .useProtocolCachePolicy
         config.httpAdditionalHeaders = ["User-Agent": EhRequestBuilder.userAgent]
@@ -112,6 +113,8 @@ nonisolated final class ThumbnailMemoryCache: @unchecked Sendable {
     private let cache = NSCache<NSURL, PlatformImage>()
     #if os(macOS)
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    #else
+    private var memoryWarningObserver: NSObjectProtocol?
     #endif
 
     private init() {
@@ -124,18 +127,28 @@ nonisolated final class ThumbnailMemoryCache: @unchecked Sendable {
             queue: .global(qos: .utility)
         )
         source.setEventHandler { [weak self] in
-            // NSCache 会自行逐出对象，但在 macOS 内存压力下主动清空可更快
-            // 释放已解码位图；URLCache 仍保留压缩数据，重新显示无需重下。
             self?.cache.removeAllObjects()
         }
         source.resume()
         memoryPressureSource = source
+        #else
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
         #endif
     }
 
     deinit {
         #if os(macOS)
         memoryPressureSource?.cancel()
+        #else
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
         #endif
     }
 
@@ -164,8 +177,12 @@ nonisolated final class ThumbnailMemoryCache: @unchecked Sendable {
                 }
             }
         }
+        let animatedDataCost = image.ehAnimatedImageData?.count ?? 0
         if let cgImage = image.cgImage {
-            return cgImage.bytesPerRow * cgImage.height
+            return cgImage.bytesPerRow * cgImage.height + animatedDataCost
+        }
+        if animatedDataCost > 0 {
+            return animatedDataCost + 512 * 1024
         }
         #endif
         return 512 * 1024
@@ -424,9 +441,13 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
 
     private func load() async {
         guard let url, !Task.isCancelled else { return }
+        if let existing = image, retryGeneration == 0 {
+            onImageLoaded?(existing)
+            return
+        }
         if let cached = ThumbnailMemoryCache.shared.get(url) {
             image = cached
-            hasFailed = false
+            if hasFailed { hasFailed = false }
             onImageLoaded?(cached)
             return
         }
@@ -478,10 +499,49 @@ typealias PlatformImage = NSImage
 typealias PlatformImage = UIImage
 #endif
 
+#if os(iOS)
+private enum EhAnimatedImageAssociatedKeys {
+    nonisolated(unsafe) static var animatedDataKey: UInt8 = 0
+    nonisolated(unsafe) static var isAnimatedDataBackedKey: UInt8 = 0
+}
+
+extension UIImage {
+    /// Compressed GIF/APNG/WebP bytes attached for streaming playback via `CGAnimateImageDataWithBlock`.
+    nonisolated var ehAnimatedImageData: Data? {
+        get {
+            objc_getAssociatedObject(self, &EhAnimatedImageAssociatedKeys.animatedDataKey) as? Data
+        }
+        set {
+            objc_setAssociatedObject(
+                self,
+                &EhAnimatedImageAssociatedKeys.animatedDataKey,
+                newValue as NSData?,
+                .OBJC_ASSOCIATION_COPY_NONATOMIC
+            )
+        }
+    }
+
+    /// Marks an image whose animation frames are streamed lazily from attached compressed data.
+    nonisolated var ehIsAnimatedDataBacked: Bool {
+        get {
+            (objc_getAssociatedObject(self, &EhAnimatedImageAssociatedKeys.isAnimatedDataBackedKey) as? NSNumber)?.boolValue ?? false
+        }
+        set {
+            objc_setAssociatedObject(
+                self,
+                &EhAnimatedImageAssociatedKeys.isAnimatedDataBackedKey,
+                newValue ? NSNumber(value: true) : nil,
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+    }
+}
+#endif
+
 extension PlatformImage {
-    var isAnimatedPlatformImage: Bool {
+    nonisolated var isAnimatedPlatformImage: Bool {
         #if os(iOS)
-        return (images?.count ?? 0) > 1
+        return (images?.count ?? 0) > 1 || ehAnimatedImageData != nil
         #else
         return representations.contains { representation in
             guard let bitmap = representation as? NSBitmapImageRep else { return false }
@@ -492,8 +552,9 @@ extension PlatformImage {
 }
 
 /// Decode animated formats with a bounded frame/pixel budget. Static images
-/// never enter this path, and very long animations are sampled instead of
-/// retaining hundreds of full decoded frames in memory.
+/// never enter this path. On iOS, compressed animation bytes up to 24 MB are
+/// attached to the decoded display frame for streaming via ImageIO rather than
+/// eagerly expanding bitmaps in memory.
 nonisolated func decodeAnimatedPlatformImage(
     data: Data,
     source: CGImageSource,
@@ -509,6 +570,24 @@ nonisolated func decodeAnimatedPlatformImage(
     // timing, which is considerably cheaper than expanding every frame here.
     return NSImage(data: data)
     #else
+    let maxStreamingDataBytes = 24 * 1024 * 1024
+    if data.count <= maxStreamingDataBytes {
+        let firstFrameOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Double(requestedMaxPixelSize),
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, firstFrameOptions as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let image = UIImage(cgImage: cgImage)
+        image.ehAnimatedImageData = data
+        image.ehIsAnimatedDataBacked = true
+        return image
+    }
+
     let boundedFrameCount = max(maximumFrames, 2)
     let stride = max(1, Int(ceil(Double(frameCount) / Double(boundedFrameCount))))
     let selectedIndices = Array(Swift.stride(from: 0, to: frameCount, by: stride))
@@ -548,12 +627,24 @@ nonisolated func decodeAnimatedPlatformImage(
 
 nonisolated private func animatedFrameDuration(source: CGImageSource, index: Int) -> TimeInterval {
     guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil)
-        as? [CFString: Any],
-          let gif = properties[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        as? [CFString: Any]
     else { return 0.1 }
-    let unclamped = gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double
-    let clamped = gif[kCGImagePropertyGIFDelayTime] as? Double
-    return max(unclamped ?? clamped ?? 0.1, 0.02)
+
+    let formatDelayKeys: [(dictionary: CFString, unclamped: CFString, clamped: CFString)] = [
+        (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime),
+        (kCGImagePropertyPNGDictionary, kCGImagePropertyAPNGUnclampedDelayTime, kCGImagePropertyAPNGDelayTime),
+        (kCGImagePropertyWebPDictionary, kCGImagePropertyWebPUnclampedDelayTime, kCGImagePropertyWebPDelayTime),
+    ]
+
+    for keys in formatDelayKeys {
+        guard let dictionary = properties[keys.dictionary] as? [CFString: Any] else { continue }
+        let unclamped = (dictionary[keys.unclamped] as? NSNumber)?.doubleValue
+        let clamped = (dictionary[keys.clamped] as? NSNumber)?.doubleValue
+        if let delay = unclamped ?? clamped {
+            return max(delay, 0.02)
+        }
+    }
+    return 0.1
 }
 
 struct PlatformAnimatedImageView: View {
@@ -581,29 +672,135 @@ struct PlatformAnimatedImageView: View {
 }
 
 #if os(iOS)
+/// Lock-protected playback generation token so `deinit` and active ImageIO
+/// callbacks can cancel streaming cleanly without actor-isolation violations.
+private nonisolated final class StreamingAnimationState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var isPlaying = false
+
+    func beginNewSession() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        isPlaying = true
+        return generation
+    }
+
+    func stop() {
+        lock.lock()
+        generation &+= 1
+        isPlaying = false
+        lock.unlock()
+    }
+
+    func shouldContinue(generation expected: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isPlaying && generation == expected
+    }
+}
+
+/// Streams GIF/APNG/WebP frames via `CGAnimateImageDataWithBlock` at native
+/// per-frame timing, falling back to `UIImageView` animation for legacy frame arrays.
+private final class StreamingAnimatedUIImageView: UIImageView {
+    private let animationState = StreamingAnimationState()
+    private var baseImage: UIImage?
+    private var isStreamingAnimation = false
+
+    deinit {
+        animationState.stop()
+    }
+
+    func configure(image: UIImage, contentMode: SwiftUI.ContentMode, isPlaying: Bool) {
+        self.contentMode = contentMode == .fill ? .scaleAspectFill : .scaleAspectFit
+        let imageChanged = baseImage !== image
+
+        if imageChanged {
+            stopStreamingAnimation()
+            stopAnimating()
+            baseImage = image
+            self.image = image
+            layer.contents = image.cgImage
+        }
+
+        if let data = image.ehAnimatedImageData {
+            if isPlaying {
+                if !isStreamingAnimation {
+                    startStreamingAnimation(data: data)
+                }
+            } else if isStreamingAnimation {
+                stopStreamingAnimation()
+            }
+        } else {
+            if isStreamingAnimation {
+                stopStreamingAnimation()
+            }
+            if isPlaying {
+                if !isAnimating { startAnimating() }
+            } else {
+                stopAnimating()
+            }
+        }
+    }
+
+    func stopPlayback() {
+        stopStreamingAnimation()
+        stopAnimating()
+    }
+
+    private func startStreamingAnimation(data: Data) {
+        let generation = animationState.beginNewSession()
+        isStreamingAnimation = true
+
+        let status = CGAnimateImageDataWithBlock(data as CFData, nil) { [weak self, animationState] _, cgImage, stop in
+            guard animationState.shouldContinue(generation: generation) else {
+                stop.pointee = true
+                return
+            }
+            MainActor.assumeIsolated {
+                guard let self, animationState.shouldContinue(generation: generation) else {
+                    stop.pointee = true
+                    return
+                }
+                self.layer.contents = cgImage
+            }
+        }
+
+        if status != noErr {
+            animationState.stop()
+            isStreamingAnimation = false
+            layer.contents = baseImage?.cgImage
+        }
+    }
+
+    private func stopStreamingAnimation() {
+        animationState.stop()
+        if isStreamingAnimation {
+            isStreamingAnimation = false
+            image = baseImage
+            layer.contents = baseImage?.cgImage
+        }
+    }
+}
+
 private struct PlatformAnimatedImageRepresentable: UIViewRepresentable {
     let image: UIImage
     let contentMode: ContentMode
     let isPlaying: Bool
 
-    func makeUIView(context: Context) -> UIImageView {
-        let view = UIImageView()
+    func makeUIView(context: Context) -> StreamingAnimatedUIImageView {
+        let view = StreamingAnimatedUIImageView()
         view.clipsToBounds = true
         return view
     }
 
-    func updateUIView(_ view: UIImageView, context: Context) {
-        view.contentMode = contentMode == .fill ? .scaleAspectFill : .scaleAspectFit
-        if view.image !== image { view.image = image }
-        if isPlaying {
-            if !view.isAnimating { view.startAnimating() }
-        } else {
-            view.stopAnimating()
-        }
+    func updateUIView(_ view: StreamingAnimatedUIImageView, context: Context) {
+        view.configure(image: image, contentMode: contentMode, isPlaying: isPlaying)
     }
 
-    static func dismantleUIView(_ view: UIImageView, coordinator: ()) {
-        view.stopAnimating()
+    static func dismantleUIView(_ view: StreamingAnimatedUIImageView, coordinator: ()) {
+        view.stopPlayback()
     }
 }
 #else

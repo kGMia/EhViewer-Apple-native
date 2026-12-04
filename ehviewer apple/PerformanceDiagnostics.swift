@@ -12,7 +12,7 @@ import os
 @MainActor
 enum PerformanceDiagnostics {
     private static let logger = Logger(
-        subsystem: "Stellatrix.ehviewer-apple",
+        subsystem: Bundle.main.bundleIdentifier ?? "kgmia.ehviewer-apple",
         // The standard Instruments Points of Interest instrument filters for
         // this category; a custom name leaves our UI markers out of captures.
         category: "PointsOfInterest"
@@ -61,7 +61,8 @@ enum GalleryPreviewDiagnostics {
 /// Background-only measurements; labels contain no URL, title or account data.
 nonisolated enum BackgroundPerformanceDiagnostics {
     private static let signposter = OSSignposter(
-        subsystem: "Stellatrix.ehviewer-apple", category: "PointsOfInterest"
+        subsystem: Bundle.main.bundleIdentifier ?? "kgmia.ehviewer-apple",
+        category: "PointsOfInterest"
     )
 
     static func measure<T>(_ name: StaticString, operation: () -> T) -> T {

@@ -47,10 +47,11 @@ final class GalleryScrollRetention {
 struct GalleryScrollAnchorRow: ViewModifier {
     let retention: GalleryScrollRetention?
     let id: Int64
+    var isEnabled: Bool = true
     @State private var owner = UUID()
 
     func body(content: Content) -> some View {
-        if let retention {
+        if let retention, isEnabled {
             content
                 .onGeometryChange(for: CGRect.self) {
                     $0.frame(in: .named(retention.coordinateSpace))

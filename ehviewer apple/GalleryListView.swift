@@ -48,11 +48,21 @@ struct GalleryListView: View {
     private enum PrimaryFeed: String {
         case home
         case popular
+        case toplist
 
         var listMode: ListMode {
             switch self {
             case .home: return .home
             case .popular: return .popular
+            case .toplist: return .home
+            }
+        }
+
+        var localizedTitle: String {
+            switch self {
+            case .home: return AppLocalization.localized("首页")
+            case .popular: return AppLocalization.localized("热门")
+            case .toplist: return AppLocalization.localized("排行榜")
             }
         }
     }
@@ -68,17 +78,16 @@ struct GalleryListView: View {
 
     @State private var viewModel = GalleryListViewModel()
     @State private var showAdvancedSearch = false
+    @State private var showFeedFilter = false
+    @State private var feedFilter = FeedFilterState()
     @State private var imageSearchRoute: NativeImageSearchRoute?
     @State private var advancedSearch = AdvancedSearchState()
     @State private var selectedQuickSearch: QuickSearchRecord?
     @State private var quickSearchModel = QuickSearchViewModel()
     @State private var favoritePickerGallery: GalleryInfo?
-    @State private var searchPanelKeyboardCommand: SearchPanelKeyboardCommand?
     @State private var selectedGallery: GalleryInfo?
     @State private var primaryFeed: PrimaryFeed
-    @FocusState private var isSearchFocused: Bool
-    @State private var searchTrailingWidth: CGFloat = 38
-    @State private var searchFieldFrame: CGRect = .zero
+    @State private var isSearchFocused = false
     @Environment(\.accessibilityReduceMotion) private var searchReduceMotion
     @Environment(\.contentRouteBackAction) private var contentRouteBackAction
     @Environment(\.gallerySearchNavigationAction) private var gallerySearchNavigationAction
@@ -154,18 +163,47 @@ struct GalleryListView: View {
         )
     }
 
-    /// 对服务器返回了 simpleTags 的列表执行本地屏蔽；没有标签摘要的
-    /// 列表样式保持原样，避免在信息不足时误删画廊。
+    /// Non-observing scroll position binding: updates the viewModel's
+    /// @ObservationIgnored anchor during scroll without invalidating GalleryListView
+    /// or GalleryWaterfallView on every row boundary.
+    private var nonObservingScrollPosition: Binding<Int64?> {
+        Binding(
+            get: { viewModel.scrollPosition },
+            set: { newValue in
+                guard viewModel.scrollPosition != newValue else { return }
+                viewModel.scrollPosition = newValue
+                if isDedicatedSearchPage {
+                    viewModel.scheduleDedicatedSearchPersistence()
+                }
+            }
+        )
+    }
+
+    /// 对服务器返回的列表执行本地过滤：屏蔽标签、设置中的排除语言与排除标签命名空间。
+    /// 无任何本地过滤规则时直接 O(1) 返回原数组，避免每次视图刷新遍历拷贝列表。
     private var displayedGalleries: [GalleryInfo] {
-        let blocked = Set(AppSettings.shared.blockedTags)
-        let visible = viewModel.galleries.filter { gallery in
-            guard !blocked.isEmpty,
-                  let tags = gallery.simpleTags,
-                  !tags.isEmpty
-            else { return true }
-            return tags.allSatisfy { !blocked.contains($0.lowercased()) }
+        let blockedList = AppSettings.shared.blockedTags
+        let excludedLanguagesMask = Int(AppSettings.shared.excludedLanguages ?? "0") ?? 0
+        let excludedNamespaces = AppSettings.shared.excludedTagNamespaces
+        guard !blockedList.isEmpty || excludedLanguagesMask != 0 || excludedNamespaces != 0 else {
+            return viewModel.galleries
         }
-        return visible
+        let blocked = Set(blockedList)
+        return viewModel.galleries.compactMap { gallery in
+            if excludedLanguagesMask != 0,
+               GalleryFilterPreferences.isGalleryExcludedByLanguage(gallery, mask: excludedLanguagesMask) {
+                return nil
+            }
+            if !blocked.isEmpty, let tags = gallery.simpleTags, !tags.isEmpty {
+                guard tags.allSatisfy({ !blocked.contains($0.lowercased()) }) else { return nil }
+            }
+            if excludedNamespaces != 0, let tags = gallery.simpleTags, !tags.isEmpty {
+                var filtered = gallery
+                filtered.simpleTags = GalleryFilterPreferences.filteringExcludedNamespaces(from: tags, mask: excludedNamespaces)
+                return filtered
+            }
+            return gallery
+        }
     }
 
     #if os(iOS)
@@ -322,13 +360,18 @@ struct GalleryListView: View {
 
     /// 当前实际运行模式 — 如果搜索框有内容，则为搜索模式
     /// 但收藏夹模式下搜索应保持在收藏夹内 (对齐 Android: 收藏夹搜索只搜收藏内容)
+    private var isShowingTopListInPrimaryFeed: Bool {
+        supportsPrimaryFeedSwitching && primaryFeed == .toplist
+    }
+
     private var effectiveMode: ListMode {
-        if !viewModel.searchText.isEmpty {
+        let activeQuery = viewModel.submittedSearchQuery.isEmpty ? viewModel.searchText : viewModel.submittedSearchQuery
+        if !activeQuery.isEmpty {
             if case .favorites = selectedBaseMode {
                 // 收藏夹下搜索保持在收藏夹模式，搜索关键词通过 searchText 传递给 API
                 return selectedBaseMode
             }
-            return .search(keyword: viewModel.searchText)
+            return .search(keyword: activeQuery)
         }
         return selectedBaseMode
     }
@@ -354,12 +397,62 @@ struct GalleryListView: View {
 
     private var isEmptyDedicatedSearch: Bool {
         isDedicatedSearchPage
-            && viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && viewModel.submittedSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && viewModel.imageSearchURL == nil
             && viewModel.galleries.isEmpty
+            && !viewModel.isLoading
+    }
+
+    private var activeSearchQuery: String {
+        let submitted = viewModel.submittedSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !submitted.isEmpty { return submitted }
+        switch mode {
+        case .search(let kw), .tag(let kw):
+            return kw.trimmingCharacters(in: .whitespacesAndNewlines)
+        default:
+            return ""
+        }
+    }
+
+    private var searchResultsHeading: String {
+        if viewModel.imageSearchURL != nil {
+            return AppLocalization.localized("以图搜图的搜索结果")
+        }
+        let query = activeSearchQuery
+        if !query.isEmpty {
+            return AppLocalization.format("「%@」的搜索结果", query)
+        }
+        if advancedSearch.hasActiveFilters {
+            return AppLocalization.localized("筛选的搜索结果")
+        }
+        return AppLocalization.localized("搜索")
+    }
+
+    private var isShowingSearchResults: Bool {
+        usesNativeSearch && !isEmptyDedicatedSearch
+    }
+
+    /// 当前信息流是否支持跳页（热门榜单为单页，不支持跳页）。
+    private var supportsPageJump: Bool {
+        if case .popular = selectedBaseMode { return false }
+        return viewModel.imageSearchURL == nil
+    }
+
+    /// 搜索页与标签/关键词搜索结果页使用系统原生 `.searchable` 搜索框与全屏候选列表；
+    /// 主页与订阅信息流迁移至原生导航栏与工具栏，不再叠加自定义悬浮顶栏。
+    private var usesNativeSearch: Bool {
+        if isDedicatedSearchPage { return true }
+        if case .tag = mode { return true }
+        if case .search = mode { return true }
+        return false
+    }
+
+    private var usesNativeFeedToolbar: Bool {
+        showsSearchControls && !usesNativeSearch
     }
 
     private var keepsSearchInCurrentPage: Bool {
-        if isDedicatedSearchPage { return true }
+        if usesNativeSearch { return true }
         if case .favorites = mode { return true }
         return gallerySearchNavigationAction == nil
     }
@@ -493,8 +586,19 @@ struct GalleryListView: View {
         .onChange(of: primaryFeed) { _, newFeed in
             guard supportsPrimaryFeedSwitching else { return }
             isSearchFocused = false
+            guard newFeed != .toplist else { return }
             viewModel.scrollPosition = nil
             viewModel.refresh(mode: newFeed.listMode)
+        }
+        .onChange(of: AppSettings.shared.defaultCategories) { _, _ in
+            guard supportsFeedFilter, feedFilter.selectedCategories == nil else { return }
+            viewModel.refresh(mode: selectedBaseMode)
+        }
+        .sheet(isPresented: $showFeedFilter) {
+            FeedFilterSheet(state: feedFilter) {
+                applyCurrentFeedFilter()
+            }
+            .adaptiveTrailingSheetPlacement()
         }
         .onChange(of: showAdvancedSearch) { _, isShowing in
             if !isShowing {
@@ -504,13 +608,19 @@ struct GalleryListView: View {
             }
         }
         .onChange(of: isSearchFocused) { _, focused in
-            if focused {
+            if focused && !viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 viewModel.updateSuggestions()
             }
         }
-        .onChange(of: viewModel.scrollPosition) { _, _ in
-            if isDedicatedSearchPage {
-                viewModel.scheduleDedicatedSearchPersistence()
+        .onChange(of: viewModel.searchText) { _, newValue in
+            if usesNativeSearch {
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !viewModel.suggestions.isEmpty {
+                        viewModel.updateSuggestions()
+                    }
+                } else {
+                    viewModel.updateSuggestions()
+                }
             }
         }
         .task(id: searchFocusRequest) {
@@ -531,18 +641,10 @@ struct GalleryListView: View {
             // pushed GalleryDetailView. Otherwise the history/suggestion layer
             // can remain above the newly loaded deep-search results.
             isSearchFocused = false
-            searchPanelKeyboardCommand = nil
         }
-        .onChange(of: searchNavigationResetRequest, initial: true) { _, request in
+        .onChange(of: searchNavigationResetRequest) { _, request in
             guard isDedicatedSearchPage, request != 0 else { return }
-            // `task(id:)` may be deferred while NavigationStack is presenting
-            // a detail destination. An observation callback is delivered to
-            // the mounted root immediately, so the new result set can never
-            // remain hidden behind the gallery that initiated it.
             withAnimation(.smooth(duration: 0.24)) {
-                // In an embedded wide layout the visible detail is owned by
-                // MainTabView, not this view's private state. Reset through the
-                // effective binding so both compact and split layouts pop it.
                 selectionBinding.wrappedValue = nil
                 sidebarPath = NavigationPath()
             }
@@ -579,29 +681,18 @@ struct GalleryListView: View {
                         galleryList
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle(navigationTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-            .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { top in
-                if abs(measuredTopSafeArea - top) > 0.5 {
-                    measuredTopSafeArea = top
-                }
-            }
+            .toolbar(.visible, for: .navigationBar)
             #endif
-            .overlay(alignment: .top) {
-                ZStack(alignment: .top) {
-                    searchDismissBackdrop(topInset: 54 + floatingSearchExtraTopInset)
-                    floatingSearchControls
-                        .padding(.horizontal, floatingSearchHorizontalPadding)
-                        .padding(.top, floatingSearchTopPadding)
-                        .zIndex(3)
-                    searchAuxiliaryOverlay
-                        .padding(.top, 52 + floatingSearchExtraTopInset)
-                        .zIndex(4)
-                }
-                .coordinateSpace(name: "gallerySearchOverlay")
+            .modifier(nativeSearchChromeModifier)
+            .modifier(nativeFeedChromeModifier)
+            .overlay {
+                fullScreenSearchCandidatesOverlay
             }
             .task {
                 // 在 NavigationStack 挂载完成后再恢复已打开的画廊，避免折叠/展开过渡期内同步写入 path 触发 UIKit 死锁。
@@ -676,23 +767,18 @@ struct GalleryListView: View {
                     galleryList
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(navigationTitle)
         .centeredSecondaryNavigationTitle()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .overlay(alignment: .top) {
-            ZStack(alignment: .top) {
-                searchDismissBackdrop(topInset: 54)
-                floatingSearchControls
-                    .padding(.horizontal, floatingSearchHorizontalPadding)
-                    .padding(.top, 8)
-                    .zIndex(3)
-                searchAuxiliaryOverlay
-                    .padding(.top, 58)
-                    .zIndex(4)
-            }
+        .modifier(nativeSearchChromeModifier)
+        .modifier(nativeFeedChromeModifier)
+        .overlay {
+            fullScreenSearchCandidatesOverlay
         }
         .sheet(isPresented: $showAdvancedSearch) {
             AdvancedSearchView(state: advancedSearch)
@@ -735,21 +821,52 @@ struct GalleryListView: View {
     }
 
     private var navigationTitle: String {
+        if usesNativeSearch {
+            if case .tag = mode { return AppLocalization.localized("标签搜索") }
+            return AppLocalization.localized("搜索")
+        }
+        if supportsPrimaryFeedSwitching {
+            #if os(macOS)
+            // macOS 首页由工具栏中的原生切换菜单承载当前栏目标题，避免与静态标题重复显示。
+            return ""
+            #else
+            return primaryFeed.localizedTitle
+            #endif
+        }
         switch selectedBaseMode {
-        case .home: return AppSettings.shared.gallerySite == .exHentai ? "ExHentai" : "E-Hentai"
+        case .home: return AppLocalization.localized("首页")
         case .subscription: return AppLocalization.localized("订阅")
         case .popular: return AppLocalization.localized("热门")
-        case .search(let kw): return kw.isEmpty
-            ? AppLocalization.localized("搜索")
-            : AppLocalization.format("搜索: %@", kw)
-        case .tag: return AppLocalization.localized("标签搜索")  // 对齐 Android: 标签关键字显示在搜索框而非标题
+        case .search: return AppLocalization.localized("搜索")
+        case .tag: return AppLocalization.localized("标签搜索")
         case .favorites: return AppLocalization.localized("收藏")
         }
     }
 
+    @ViewBuilder
+    private var activeInlineHeaderView: some View {
+        if isShowingSearchResults {
+            searchResultsBanner
+        } else if supportsFeedFilter && feedFilter.hasActiveFilters {
+            feedFilterBanner
+        }
+    }
+
+    private var activeInlineHeaderAnyView: AnyView? {
+        if isShowingSearchResults {
+            return AnyView(searchResultsBanner)
+        }
+        if supportsFeedFilter && feedFilter.hasActiveFilters {
+            return AnyView(feedFilterBanner)
+        }
+        return nil
+    }
+
     private var galleryList: some View {
         Group {
-            if isEmptyDedicatedSearch {
+            if isShowingTopListInPrimaryFeed {
+                TopListView(selection: selectionBinding, overridesNavigationTitle: false)
+            } else if isEmptyDedicatedSearch {
                 dedicatedSearchLanding
             } else if galleryDisplayMode == .grid {
                 navigationWaterfall
@@ -757,6 +874,7 @@ struct GalleryListView: View {
                 standardGalleryList
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationDestination(for: GalleryInfo.self) { gallery in
             GalleryDetailView(gallery: gallery)
                 .id(gallery.gid)
@@ -777,8 +895,8 @@ struct GalleryListView: View {
         let showPages = AppSettings.shared.showGalleryPages
         return GalleryWaterfallView(
             galleries: displayedGalleries,
-            topInset: (showsSearchControls ? 72 + floatingSearchExtraTopInset : 0) + externalTopInset,
-            scrollPosition: $viewModel.scrollPosition,
+            topInset: externalTopInset,
+            scrollPosition: nonObservingScrollPosition,
             showsContinueReading: {
                 if case .home = selectedBaseMode { return true }
                 return false
@@ -787,6 +905,7 @@ struct GalleryListView: View {
             hasMore: viewModel.hasMore,
             hasPreviousPage: viewModel.hasPreviousPage,
             scrollRetention: viewModel.scrollRetention,
+            headerContent: activeInlineHeaderAnyView,
             onRefresh: { await viewModel.refreshOrLoadPrevious(mode: effectiveMode) },
             onLoadMore: { await viewModel.loadMore(mode: effectiveMode) }
         ) { gallery in
@@ -825,13 +944,20 @@ struct GalleryListView: View {
         let showRating = AppSettings.shared.showGalleryRating
         let showPages = AppSettings.shared.showGalleryPages
         return List {
-            if showsSearchControls || externalTopInset > 0 {
+            if externalTopInset > 0 {
                 Color.clear
-                    .frame(height: (showsSearchControls ? 72 + floatingSearchExtraTopInset : 0) + externalTopInset)
+                    .frame(height: externalTopInset)
                     .listRowInsets(EdgeInsets())
                     .listRowSeparator(.hidden)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+            }
+
+            if activeInlineHeaderAnyView != nil {
+                activeInlineHeaderView
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
 
             // Fix F2-1: \u9996\u9875\u9876\u90e8\u663e\u793a\u201c\u7ee7\u7eed\u9605\u8bfb\u201d\u5361\u7247
@@ -891,7 +1017,7 @@ struct GalleryListView: View {
                     .listRowSeparator(.hidden)
                 }
                 .id(gallery.gid)
-                .modifier(GalleryScrollAnchorRow(retention: viewModel.scrollRetention, id: gallery.gid))
+                .modifier(GalleryScrollAnchorRow(retention: viewModel.scrollRetention, id: gallery.gid, isEnabled: viewModel.hasPreviousPage))
             }
 
             // 加载更多
@@ -906,10 +1032,11 @@ struct GalleryListView: View {
             }
         }
         .listStyle(.plain)
-        .scrollPosition(id: $viewModel.scrollPosition)
+        .scrollPosition(id: nonObservingScrollPosition)
         .modifier(GalleryScrollRetentionModifier(
             retention: viewModel.scrollRetention
         ))
+        .scrollEdgeEffectStyle(.soft, for: .top)
         #if os(iOS)
         .scrollDismissesKeyboard(.immediately)
         #endif
@@ -922,6 +1049,11 @@ struct GalleryListView: View {
     private var embeddedContent: some View {
         sidebarContent
             .navigationTitle(navigationTitle)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .modifier(nativeSearchChromeModifier)
+            .modifier(nativeFeedChromeModifier)
             .task {
                 if viewModel.galleries.isEmpty && !isEmptyDedicatedSearch {
                     viewModel.loadGalleries(mode: selectedBaseMode)
@@ -936,10 +1068,12 @@ struct GalleryListView: View {
         let fixThumb = AppSettings.shared.fixThumbUrl
         let showRating = AppSettings.shared.showGalleryRating
         let showPages = AppSettings.shared.showGalleryPages
-        let waterfallTopInset: CGFloat = (showsSearchControls ? 72 + floatingSearchExtraTopInset : 0) + externalTopInset
+        let waterfallTopInset: CGFloat = externalTopInset
         return VStack(spacing: 0) {
             Group {
-                if isEmptyDedicatedSearch {
+                if isShowingTopListInPrimaryFeed {
+                    TopListView(selection: selectionBinding, overridesNavigationTitle: false)
+                } else if isEmptyDedicatedSearch {
                     dedicatedSearchLanding
                 } else if viewModel.galleries.isEmpty && viewModel.errorMessage != nil && !viewModel.isLoading {
                     errorView
@@ -947,12 +1081,13 @@ struct GalleryListView: View {
                     GalleryWaterfallView(
                         galleries: displayedGalleries,
                         topInset: waterfallTopInset,
-                        scrollPosition: $viewModel.scrollPosition,
+                        scrollPosition: nonObservingScrollPosition,
                         showsContinueReading: false,
                         isLoading: viewModel.isLoading,
                         hasMore: viewModel.hasMore,
                         hasPreviousPage: viewModel.hasPreviousPage,
                         scrollRetention: viewModel.scrollRetention,
+                        headerContent: activeInlineHeaderAnyView,
                         onRefresh: { await viewModel.refreshOrLoadPrevious(mode: effectiveMode) },
                         onLoadMore: { await viewModel.loadMore(mode: effectiveMode) }
                     ) { gallery in
@@ -984,17 +1119,20 @@ struct GalleryListView: View {
                     }
                 } else {
                     List(selection: feedSelectionID) {
-                        // A real row is used instead of contentMargins because
-                        // List may ignore scroll-content top margins. It
-                        // keeps the first gallery clear of the floating search
-                        // controls and naturally scrolls away with the feed.
-                        if showsSearchControls || externalTopInset > 0 {
+                        if externalTopInset > 0 {
                             Color.clear
-                                .frame(height: (showsSearchControls ? 72 + floatingSearchExtraTopInset : 0) + externalTopInset)
+                                .frame(height: externalTopInset)
                                 .listRowInsets(EdgeInsets())
                                 .listRowSeparator(.hidden)
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
+                        }
+
+                        if activeInlineHeaderAnyView != nil {
+                            activeInlineHeaderView
+                                .listRowInsets(EdgeInsets())
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
                         }
 
                         if viewModel.hasPreviousPage {
@@ -1057,7 +1195,7 @@ struct GalleryListView: View {
                                     .listRowSeparator(.hidden)
                                 #endif
                             }
-                            .modifier(GalleryScrollAnchorRow(retention: viewModel.scrollRetention, id: gallery.gid))
+                            .modifier(GalleryScrollAnchorRow(retention: viewModel.scrollRetention, id: gallery.gid, isEnabled: viewModel.hasPreviousPage))
                         }
 
                         if viewModel.hasMore {
@@ -1069,7 +1207,7 @@ struct GalleryListView: View {
                                 }
                         }
                     }
-                    .scrollPosition(id: $viewModel.scrollPosition)
+                    .scrollPosition(id: nonObservingScrollPosition)
                     .modifier(GalleryScrollRetentionModifier(
                         retention: viewModel.scrollRetention
                     ))
@@ -1093,33 +1231,14 @@ struct GalleryListView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         #if os(macOS)
         .background(Color(nsColor: .windowBackgroundColor))
-        #else
-        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { top in
-            if abs(measuredTopSafeArea - top) > 0.5 {
-                measuredTopSafeArea = top
-            }
-        }
         #endif
-        .overlay(alignment: .top) {
-            if showsSearchControls {
-                ZStack(alignment: .top) {
-                    searchDismissBackdrop(topInset: 54 + floatingSearchExtraTopInset)
-                        .zIndex(1)
-
-                    floatingSearchControls
-                        .padding(.horizontal, floatingSearchHorizontalPadding)
-                        .padding(.top, floatingSearchTopPadding)
-                        .zIndex(3)
-
-                    searchAuxiliaryOverlay
-                        .padding(.top, 52 + floatingSearchExtraTopInset)
-                        .zIndex(4)
-                }
-                .coordinateSpace(name: "gallerySearchOverlay")
-            }
+        .overlay {
+            fullScreenSearchCandidatesOverlay
         }
         .sheet(isPresented: $showAdvancedSearch) {
             AdvancedSearchView(state: advancedSearch)
@@ -1156,167 +1275,195 @@ struct GalleryListView: View {
         }
     }
 
-    /// Search and feed navigation float over the scrolling content on every
-    /// platform. Liquid Glass keeps the field visually separate without
-    /// introducing a fixed header band.
-    private var floatingSearchControls: some View {
-        GlassEffectContainer(spacing: 8) {
-        HStack(spacing: 8) {
-            if let contentRouteBackAction {
-                Button(action: contentRouteBackAction.perform) {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 38, height: 38)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .help("返回")
-                .accessibilityIdentifier("gallery.search.back")
-            }
-
-            if supportsPrimaryFeedSwitching && !isSearchFocused {
-                Menu {
-                    Button {
-                        primaryFeed = .home
-                    } label: {
-                        Label("首页", systemImage: primaryFeed == .home ? "checkmark" : "house")
+    /// 搜索结果顶部标题（「某某」的搜索结果）与已启用的高级筛选状态胶囊条。
+    private var searchResultsBanner: some View {
+        let chips = advancedSearch.activeFilterChips
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(searchResultsHeading)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                if !chips.isEmpty {
+                    Button("清除筛选") {
+                        advancedSearch.reset()
+                        viewModel.searchWithAdvanced(advancedSearch)
                     }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
 
-                    Button {
-                        primaryFeed = .popular
-                    } label: {
-                        Label("热门", systemImage: primaryFeed == .popular ? "checkmark" : "flame")
+            if !chips.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(chips) { chip in
+                            Button {
+                                advancedSearch.removeFilter(chip.action)
+                                viewModel.searchWithAdvanced(advancedSearch)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: chip.systemImage)
+                                        .font(.caption2)
+                                    Text(chip.label)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .foregroundStyle(.primary)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .adaptiveGlassSurface(in: Capsule(), interactive: true, tint: Color.accentColor.opacity(0.18))
+                            .accessibilityLabel("移除筛选：\(chip.label)")
+                        }
                     }
-                } label: {
-                    Image(systemName: primaryFeed == .home ? "house" : "flame")
-                        .frame(width: 38, height: 38)
-                        .contentShape(Circle())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .help(AppLocalization.localized(primaryFeed == .home ? "切换到热门" : "切换到首页"))
-                .accessibilityLabel("切换首页与热门")
-            }
-
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                searchFieldControl
-
-                Button {
-                    isSearchFocused = false
-                    imageSearchRoute = NativeImageSearchRoute(initialData: nil)
-                } label: {
-                    Image(systemName: "photo")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("以图搜图")
-                .accessibilityLabel("以图搜图")
-
-                Button {
-                    if viewModel.searchText.isEmpty {
-                        isSearchFocused = false
-                        showAdvancedSearch = true
-                    } else {
-                        clearSearchText()
-                    }
-                } label: {
-                    Image(systemName: viewModel.searchText.isEmpty
-                          ? (advancedSearch.isEnabled ? "slider.horizontal.3" : "line.3.horizontal.decrease.circle")
-                          : "xmark.circle.fill")
-                        .symbolRenderingMode(.hierarchical)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(
-                            viewModel.searchText.isEmpty && advancedSearch.isEnabled
-                                ? Color.accentColor
-                                : Color.secondary
-                        )
-                        .frame(width: 26, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(AppLocalization.localized(viewModel.searchText.isEmpty ? "高级搜索" : "清除搜索"))
-                .accessibilityLabel(AppLocalization.localized(viewModel.searchText.isEmpty ? "高级搜索" : "清除搜索"))
-            }
-            .padding(.horizontal, 12)
-            #if os(macOS)
-            .frame(height: 38)
-            #else
-            .frame(height: 40)
-            #endif
-            .frame(maxWidth: .infinity)
-            .contentShape(Capsule())
-            .onTapGesture { focusSearchFromCommand() }
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .overlay(
-                Capsule().stroke(
-                    isSearchFocused ? Color.accentColor.opacity(0.55) : Color.clear,
-                    lineWidth: 1.5
-                )
-            )
-            .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .named("gallerySearchOverlay"))
-            } action: { frame in
-                if abs(frame.width - searchFieldFrame.width) > 1 || abs(frame.minX - searchFieldFrame.minX) > 1 {
-                    searchFieldFrame = frame
-                }
-            }
-
-            Button {
-                if isSearchFocused {
-                    isSearchFocused = false
-                } else {
-                    toggleGalleryDisplayMode()
-                }
-            } label: {
-                Image(systemName: isSearchFocused ? "xmark" :
-                        (galleryDisplayMode == .list ? "rectangle.grid.2x2" : "list.bullet"))
-                    .contentTransition(searchReduceMotion ? .identity : .symbolEffect(.replace))
-                    .frame(width: 38, height: 38)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .circle)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
-                searchTrailingWidth = $0
-            }
-            .help(AppLocalization.localized(isSearchFocused ? "结束搜索输入" :
-                    (galleryDisplayMode == .list ? "切换到瀑布流" : "切换到列表")))
-            .accessibilityLabel(AppLocalization.localized(isSearchFocused ? "结束搜索输入" :
-                    (galleryDisplayMode == .list ? "切换到瀑布流" : "切换到列表")))
-            .accessibilityIdentifier(isSearchFocused ? "gallery.search.dismiss" : "gallery.display.toggle")
-
-            if !isSearchFocused {
-                Button {
-                    if maximumJumpPage > 0 {
-                        viewModel.showGoToDialog = true
-                    } else {
-                        viewModel.showJumpDialog = true
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .frame(width: 38, height: 38)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .disabled(viewModel.galleries.isEmpty || viewModel.imageSearchURL != nil)
-                .help("跳页")
-                .accessibilityIdentifier("gallery.search.jump")
-                .transition(searchReduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
+                .scrollClipDisabled()
             }
         }
-        }
-        .animation(searchReduceMotion ? nil : .spring(duration: 0.36, bounce: 0.24), value: isSearchFocused)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
     }
 
-    private func searchRecordsPanel(maximumHeight: CGFloat) -> some View {
+    private var supportsFeedFilter: Bool {
+        guard usesNativeFeedToolbar, !isShowingTopListInPrimaryFeed else { return false }
+        switch selectedBaseMode {
+        case .home, .subscription: return true
+        default: return false
+        }
+    }
+
+    private func applyCurrentFeedFilter() {
+        viewModel.applyFeedFilter(
+            languageTag: feedFilter.language.searchTag,
+            categories: feedFilter.selectedCategories,
+            minRating: feedFilter.minRating,
+            mode: selectedBaseMode
+        )
+    }
+
+    /// 首页与订阅信息流已启用的语言 / 类型 / 评分筛选胶囊条。
+    private var feedFilterBanner: some View {
+        let chips = feedFilter.activeChips
+        return HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(chips) { chip in
+                        Button {
+                            feedFilter.removeFilter(chip.action)
+                            applyCurrentFeedFilter()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: chip.systemImage)
+                                    .font(.caption2)
+                                Text(chip.label)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .foregroundStyle(.primary)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .adaptiveGlassSurface(in: Capsule(), interactive: true, tint: Color.accentColor.opacity(0.18))
+                        .accessibilityLabel("移除筛选：\(chip.label)")
+                    }
+                }
+                .padding(.leading, 16)
+                .padding(.vertical, 2)
+            }
+            .scrollClipDisabled()
+
+            Button("清除筛选") {
+                feedFilter.reset()
+                applyCurrentFeedFilter()
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+            .buttonStyle(.plain)
+            .padding(.trailing, 16)
+        }
+        .padding(.vertical, 6)
+    }
+
+    /// 主页与订阅信息流的原生导航栏工具栏修饰符（对齐 Apple HIG）。
+    private var nativeFeedChromeModifier: NativeFeedChromeModifier {
+        NativeFeedChromeModifier(
+            isEnabled: usesNativeFeedToolbar,
+            supportsPrimaryFeedSwitching: supportsPrimaryFeedSwitching,
+            selectedFeedTitle: primaryFeed.localizedTitle,
+            isHome: primaryFeed == .home,
+            isPopular: primaryFeed == .popular,
+            isTopList: primaryFeed == .toplist,
+            supportsFeedFilter: supportsFeedFilter,
+            isFeedFilterActive: feedFilter.hasActiveFilters,
+            galleryDisplayMode: galleryDisplayMode,
+            supportsPageJump: supportsPageJump,
+            canJump: !viewModel.galleries.isEmpty,
+            isLoading: viewModel.isLoading,
+            reduceMotion: searchReduceMotion,
+            backAction: contentRouteBackAction,
+            onSelectHome: { primaryFeed = .home },
+            onSelectPopular: { primaryFeed = .popular },
+            onSelectTopList: { primaryFeed = .toplist },
+            onOpenFeedFilter: { showFeedFilter = true },
+            onRefresh: { viewModel.refresh(mode: effectiveMode) },
+            onToggleDisplayMode: toggleGalleryDisplayMode,
+            onJump: {
+                if maximumJumpPage > 0 {
+                    viewModel.showGoToDialog = true
+                } else {
+                    viewModel.showJumpDialog = true
+                }
+            }
+        )
+    }
+
+    /// 搜索页原生 `.searchable` + 原生工具栏修饰符（对齐 Apple Books / 系统应用）。
+    private var nativeSearchChromeModifier: NativeSearchChromeModifier {
+        NativeSearchChromeModifier(
+            isEnabled: usesNativeSearch,
+            searchText: $viewModel.searchText,
+            isPresented: $isSearchFocused,
+            isAdvancedEnabled: advancedSearch.hasActiveFilters,
+            galleryDisplayMode: galleryDisplayMode,
+            canJump: !viewModel.galleries.isEmpty && viewModel.imageSearchURL == nil,
+            backAction: contentRouteBackAction,
+            onSubmit: submitSearch,
+            onOpenImageSearch: {
+                isSearchFocused = false
+                imageSearchRoute = NativeImageSearchRoute(initialData: nil)
+            },
+            onOpenAdvancedSearch: {
+                isSearchFocused = false
+                showAdvancedSearch = true
+            },
+            onToggleDisplayMode: toggleGalleryDisplayMode,
+            onJump: {
+                if maximumJumpPage > 0 {
+                    viewModel.showGoToDialog = true
+                } else {
+                    viewModel.showJumpDialog = true
+                }
+            }
+        )
+    }
+
+    private var fullScreenSearchCandidates: some View {
         SearchRecordsPanelContent(
             vm: quickSearchModel,
             selectedSearch: $selectedQuickSearch,
@@ -1329,6 +1476,7 @@ struct GalleryListView: View {
                 submitSearch()
             },
             onDeleteHistory: viewModel.removeSearchHistory,
+            onClearHistory: viewModel.clearSearchHistory,
             onSelectSuggestion: { suggestion in
                 viewModel.applySuggestion(suggestion)
             },
@@ -1336,65 +1484,16 @@ struct GalleryListView: View {
                 submitSearch()
             },
             onDismiss: { isSearchFocused = false },
-            keyboardCommand: searchPanelKeyboardCommand,
-            canSaveCurrentSearch: viewModel.imageSearchURL == nil,
-            maximumHeight: maximumHeight
+            canSaveCurrentSearch: viewModel.imageSearchURL == nil
         )
     }
 
     @ViewBuilder
-    private var searchFieldControl: some View {
-        #if os(iOS)
-        if keepsSearchInCurrentPage {
-            interactiveSearchField
-        } else {
-            Button(action: focusSearchFromCommand) {
-                Text(viewModel.searchText.isEmpty ? "搜索" : viewModel.searchText)
-                    .foregroundStyle(viewModel.searchText.isEmpty ? .secondary : .primary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("打开搜索")
-            .accessibilityIdentifier("gallery.search.field")
+    private var fullScreenSearchCandidatesOverlay: some View {
+        if usesNativeSearch && isSearchFocused && !isEmptyDedicatedSearch {
+            fullScreenSearchCandidates
+                .zIndex(5)
         }
-        #else
-        interactiveSearchField
-        #endif
-    }
-
-    private var interactiveSearchField: some View {
-        TextField("搜索", text: $viewModel.searchText)
-            .textFieldStyle(.plain)
-            .focused($isSearchFocused)
-            .onSubmit { submitSearch() }
-            .onChange(of: viewModel.searchText) { _, _ in
-                viewModel.updateSuggestions()
-            }
-            #if os(macOS)
-            .onKeyPress(.downArrow) {
-                sendSearchPanelCommand(.next)
-                return .handled
-            }
-            .onKeyPress(.upArrow) {
-                sendSearchPanelCommand(.previous)
-                return .handled
-            }
-            .onKeyPress(.return) {
-                sendSearchPanelCommand(.confirm)
-                return .handled
-            }
-            .onKeyPress(.escape) {
-                isSearchFocused = false
-                return .handled
-            }
-            #else
-            .submitLabel(.search)
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            #endif
-            .accessibilityIdentifier("gallery.search.field")
     }
 
     private func focusSearchFromCommand() {
@@ -1406,45 +1505,10 @@ struct GalleryListView: View {
         }
     }
 
-    /// 空搜索页承载排行榜；聚焦搜索框时，统一的历史与候选面板覆盖在其上。
+    /// 空搜索页直接展示搜索历史与已保存搜索（排行榜已迁移至首页）。
     private var dedicatedSearchLanding: some View {
-        TopListView(selection: selectionBinding)
-            .padding(.top, showsSearchControls ? 64 : 0)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    @ViewBuilder
-    private var searchAuxiliaryOverlay: some View {
-        ZStack(alignment: .top) {
-            if isSearchFocused {
-                GeometryReader { geometry in
-                    let sideInset: CGFloat = 8
-                    let hasMeasuredField = searchFieldFrame.width > 60
-                    let panelWidth: CGFloat = hasMeasuredField
-                        ? max(220, searchFieldFrame.width - sideInset * 2)
-                        : max(220, geometry.size.width - searchTrailingWidth - 40)
-                    let leadingOffset: CGFloat = hasMeasuredField
-                        ? max(10, searchFieldFrame.minX + sideInset)
-                        : (contentRouteBackAction == nil ? 0 : 46) + 18
-
-                    HStack(spacing: 0) {
-                        searchRecordsPanel(maximumHeight: min(340, max(160, geometry.size.height - 16)))
-                            .frame(width: panelWidth, alignment: .top)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, leadingOffset)
-                }
-                .transition(
-                    searchReduceMotion
-                        ? .opacity
-                        : .asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .top)),
-                            removal: .opacity.combined(with: .scale(scale: 0.97, anchor: .top))
-                        )
-                )
-            }
-        }
-        .animation(searchReduceMotion ? nil : .spring(duration: 0.38, bounce: 0.26), value: isSearchFocused)
+        fullScreenSearchCandidates
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var galleryDisplayMode: EhSettings.ListMode {
@@ -1458,27 +1522,6 @@ struct GalleryListView: View {
         withTransaction(transaction) {
             AppSettings.shared.listMode = galleryDisplayMode == .list ? .grid : .list
         }
-    }
-
-    @ViewBuilder
-    private func searchDismissBackdrop(topInset: CGFloat) -> some View {
-        if isSearchFocused {
-            VStack(spacing: 0) {
-                Color.clear
-                    .frame(height: topInset)
-                    .contentShape(Rectangle())
-                    .onTapGesture { isSearchFocused = false }
-
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { isSearchFocused = false }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private func sendSearchPanelCommand(_ action: SearchPanelKeyboardAction) {
-        searchPanelKeyboardCommand = SearchPanelKeyboardCommand(action: action)
     }
 
     /// 列表收藏与详情页保持相同语义：“每次询问”会先展示收藏夹，
@@ -1606,7 +1649,7 @@ struct GalleryListView: View {
                                 } label: {
                                     Label("上一页", systemImage: "chevron.left")
                                 }
-                                .buttonStyle(.bordered)
+                                .adaptiveGlassButton()
                             }
                             if let nextHref = viewModel.nextHref {
                                 Button {
@@ -1615,7 +1658,7 @@ struct GalleryListView: View {
                                 } label: {
                                     Label("下一页", systemImage: "chevron.right")
                                 }
-                                .buttonStyle(.bordered)
+                                .adaptiveGlassButton()
                             }
                         }
                     }
@@ -1640,6 +1683,7 @@ struct GalleryListView: View {
                             viewModel.goToDate(viewModel.jumpDate, mode: effectiveMode)
                         }
                     }
+                    .adaptiveGlassButton(prominent: true)
                 }
             }
         }
@@ -1672,11 +1716,245 @@ struct GalleryListView: View {
             Button("重试") {
                 viewModel.loadGalleries(mode: effectiveMode)
             }
-            .buttonStyle(.bordered)
+            .adaptiveGlassButton()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+
+/// 搜索页原生 `.searchable` 与系统工具栏修饰符：对齐 Apple Books / 系统应用的原生搜索交互。
+private struct NativeSearchChromeModifier: ViewModifier {
+    let isEnabled: Bool
+    @Binding var searchText: String
+    @Binding var isPresented: Bool
+    let isAdvancedEnabled: Bool
+    let galleryDisplayMode: EhSettings.ListMode
+    let canJump: Bool
+    let backAction: ContentRouteBackAction?
+    let onSubmit: () -> Void
+    let onOpenImageSearch: () -> Void
+    let onOpenAdvancedSearch: () -> Void
+    let onToggleDisplayMode: () -> Void
+    let onJump: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content
+                .searchable(
+                    text: $searchText,
+                    isPresented: $isPresented,
+                    prompt: "搜索画廊、标签或上传者"
+                )
+                .onSubmit(of: .search, onSubmit)
+                .toolbar {
+                    if let backAction {
+                        ToolbarItem(placement: .navigation) {
+                            Button(action: backAction.perform) {
+                                Label("返回", systemImage: "chevron.left")
+                            }
+                            .accessibilityIdentifier("gallery.search.back")
+                        }
+                    }
+
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button(action: onOpenImageSearch) {
+                            Label("以图搜图", systemImage: "photo")
+                        }
+                        .help("以图搜图")
+
+                        Button(action: onOpenAdvancedSearch) {
+                            Label(
+                                "高级搜索",
+                                systemImage: isAdvancedEnabled ? "slider.horizontal.3" : "line.3.horizontal.decrease.circle"
+                            )
+                        }
+                        .tint(isAdvancedEnabled ? Color.accentColor : nil)
+                        .help("高级搜索")
+
+                        #if os(iOS)
+                        Menu {
+                            Button(action: onToggleDisplayMode) {
+                                Label(
+                                    AppLocalization.localized(galleryDisplayMode == .list ? "切换到瀑布流" : "切换到列表"),
+                                    systemImage: galleryDisplayMode == .list ? "rectangle.grid.2x2" : "list.bullet"
+                                )
+                            }
+
+                            Button(action: onJump) {
+                                Label("跳页", systemImage: "arrow.up.arrow.down")
+                            }
+                            .disabled(!canJump)
+                        } label: {
+                            Label("更多", systemImage: "ellipsis.circle")
+                        }
+                        #else
+                        Button(action: onToggleDisplayMode) {
+                            Label(
+                                AppLocalization.localized(galleryDisplayMode == .list ? "切换到瀑布流" : "切换到列表"),
+                                systemImage: galleryDisplayMode == .list ? "rectangle.grid.2x2" : "list.bullet"
+                            )
+                        }
+                        .help(AppLocalization.localized(galleryDisplayMode == .list ? "切换到瀑布流" : "切换到列表"))
+                        .accessibilityIdentifier("gallery.display.toggle")
+
+                        Button(action: onJump) {
+                            Label("跳页", systemImage: "arrow.up.arrow.down")
+                        }
+                        .disabled(!canJump)
+                        .help("跳页")
+                        .accessibilityIdentifier("gallery.search.jump")
+                        #endif
+                    }
+                }
+        } else {
+            content
         }
     }
 }
 
+/// 主页与订阅信息流的原生系统工具栏修饰符（对齐 Apple HIG）。
+private struct NativeFeedChromeModifier: ViewModifier {
+    let isEnabled: Bool
+    let supportsPrimaryFeedSwitching: Bool
+    let selectedFeedTitle: String
+    let isHome: Bool
+    let isPopular: Bool
+    let isTopList: Bool
+    let supportsFeedFilter: Bool
+    let isFeedFilterActive: Bool
+    let galleryDisplayMode: EhSettings.ListMode
+    let supportsPageJump: Bool
+    let canJump: Bool
+    let isLoading: Bool
+    let reduceMotion: Bool
+    let backAction: ContentRouteBackAction?
+    let onSelectHome: () -> Void
+    let onSelectPopular: () -> Void
+    let onSelectTopList: () -> Void
+    let onOpenFeedFilter: () -> Void
+    let onRefresh: () -> Void
+    let onToggleDisplayMode: () -> Void
+    let onJump: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content
+                .toolbar {
+                    if let backAction {
+                        ToolbarItem(placement: .navigation) {
+                            Button(action: backAction.perform) {
+                                Label("返回", systemImage: "chevron.left")
+                            }
+                            .accessibilityIdentifier("gallery.search.back")
+                        }
+                    }
+
+                    if supportsPrimaryFeedSwitching {
+                        #if os(iOS)
+                        ToolbarItem(placement: .principal) {
+                            primaryFeedMenu
+                        }
+                        #else
+                        ToolbarItem(placement: .navigation) {
+                            macOSPrimaryFeedMenu
+                        }
+                        #endif
+                    }
+
+                    if !isTopList {
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            #if os(macOS)
+                            Button(action: onRefresh) {
+                                Label("刷新", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(isLoading)
+                            .help("刷新")
+                            #endif
+
+                            if supportsFeedFilter {
+                                Button(action: onOpenFeedFilter) {
+                                    Label(
+                                        "筛选",
+                                        systemImage: isFeedFilterActive
+                                            ? "line.3.horizontal.decrease.circle.fill"
+                                            : "line.3.horizontal.decrease.circle"
+                                    )
+                                }
+                                .tint(isFeedFilterActive ? Color.accentColor : nil)
+                                .help("筛选语言、类型与评分")
+                                .accessibilityIdentifier("gallery.feed.filter")
+                            }
+
+                            Button(action: onToggleDisplayMode) {
+                                Label(
+                                    AppLocalization.localized(galleryDisplayMode == .list ? "切换到瀑布流" : "切换到列表"),
+                                    systemImage: galleryDisplayMode == .list ? "rectangle.grid.2x2" : "list.bullet"
+                                )
+                                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                            }
+                            .help(AppLocalization.localized(galleryDisplayMode == .list ? "切换到瀑布流" : "切换到列表"))
+                            .accessibilityIdentifier("gallery.display.toggle")
+
+                            if supportsPageJump {
+                                Button(action: onJump) {
+                                    Label("跳页", systemImage: "arrow.up.arrow.down")
+                                }
+                                .disabled(!canJump)
+                                .help("跳页")
+                                .accessibilityIdentifier("gallery.search.jump")
+                            }
+                        }
+                    }
+                }
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private var primaryFeedMenuItems: some View {
+        Button(action: onSelectHome) {
+            Label("首页", systemImage: isHome ? "checkmark" : "house")
+        }
+        Button(action: onSelectPopular) {
+            Label("热门", systemImage: isPopular ? "checkmark" : "flame")
+        }
+        Button(action: onSelectTopList) {
+            Label("排行榜", systemImage: isTopList ? "checkmark" : "chart.bar")
+        }
+    }
+
+    private var primaryFeedMenu: some View {
+        Menu {
+            primaryFeedMenuItems
+        } label: {
+            HStack(spacing: 4) {
+                Text(selectedFeedTitle)
+                    .font(.headline)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .help("切换首页、热门与排行榜")
+        .accessibilityLabel("切换首页、热门与排行榜")
+    }
+
+    /// macOS 工具栏中的 Menu 会自动绘制单个系统下拉箭头，无需额外拼接 chevron.down。
+    private var macOSPrimaryFeedMenu: some View {
+        Menu {
+            primaryFeedMenuItems
+        } label: {
+            Text(selectedFeedTitle)
+                .font(.headline)
+        }
+        .help("切换首页、热门与排行榜")
+        .accessibilityLabel("切换首页、热门与排行榜")
+    }
+}
 
 #Preview {
     GalleryListView(mode: .home)
