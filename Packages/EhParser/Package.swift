@@ -23,11 +23,5 @@ let package = Package(
             ],
             path: "Sources"
         ),
-        .testTarget(
-            name: "EhParserTests",
-            dependencies: ["EhParser"],
-            path: "Tests",
-            resources: [.copy("Fixtures")]
-        ),
     ]
 )

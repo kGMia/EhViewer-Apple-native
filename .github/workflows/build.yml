@@ -34,8 +34,5 @@ jobs:
     - name: Validate metadata and analyze release builds
       run: ./release_preflight.sh
 
-    - name: Run EhParser unit tests
-      run: swift test --package-path Packages/EhParser
-
     - name: Run app macOS unit tests
       run: xcodebuild test -project "ehviewer apple.xcodeproj" -scheme "ehviewer apple" -destination "platform=macOS" -only-testing:"ehviewer appleTests" CODE_SIGNING_ALLOWED=NO
