@@ -302,18 +302,10 @@ extension View {
         #endif
     }
 
-    /// OS 27.2 原生二级页居中标题布局，低版本保持系统默认行为。
+    /// 保持系统默认二级页标题对齐（兼容 Xcode 27.1 SDK；`toolbarTitleAlignment` 仅存在于 iOS 27.2+ SDK）。
     @ViewBuilder
     func centeredSecondaryNavigationTitle() -> some View {
-        #if os(iOS)
-        if #available(iOS 27.2, *) {
-            self.toolbarTitleAlignment(.center)
-        } else {
-            self
-        }
-        #else
         self
-        #endif
     }
 
     /// 保留居中默认表单布局（避免 iPadOS 上弹窗偏右显示）。

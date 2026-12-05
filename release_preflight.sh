@@ -100,8 +100,10 @@ if [[ "${1:-}" == "--metadata-only" ]]; then
     exit 0
 fi
 
+ACTIVE_DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
+
 print "[检查] macOS Release 静态分析…"
-env DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" \
+env DEVELOPER_DIR="$ACTIVE_DEVELOPER_DIR" \
     xcodebuild -quiet analyze \
     -project "$PROJECT_FILE" \
     -scheme "$SCHEME" \
@@ -111,7 +113,7 @@ env DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
     CODE_SIGNING_ALLOWED=NO
 
 print "[检查] iOS/iPadOS Release 静态分析…"
-env DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" \
+env DEVELOPER_DIR="$ACTIVE_DEVELOPER_DIR" \
     xcodebuild -quiet analyze \
     -project "$PROJECT_FILE" \
     -scheme "$SCHEME" \

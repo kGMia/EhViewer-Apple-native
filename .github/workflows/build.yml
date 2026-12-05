@@ -14,7 +14,7 @@ jobs:
     
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Select Xcode 27
       shell: bash
@@ -28,6 +28,7 @@ jobs:
           echo "::error::This project requires Xcode 27; the runner has no Xcode 27 installation."
           exit 1
         fi
+        echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
         xcodebuild -version
 
     - name: Validate metadata and analyze release builds
