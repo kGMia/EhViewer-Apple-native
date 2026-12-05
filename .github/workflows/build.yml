@@ -5,10 +5,11 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   preflight:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     
     steps:
@@ -20,12 +21,13 @@ jobs:
       run: |
         shopt -s nullglob
         candidates=(/Applications/Xcode_27*.app)
-        if (( ${#candidates[@]} == 0 )); then
+        if (( ${#candidates[@]} > 0 )); then
+          selected=$(printf '%s\n' "${candidates[@]}" | sort -V | tail -n 1)
+          sudo xcode-select -s "$selected/Contents/Developer"
+        elif ! xcodebuild -version | grep -q "^Xcode 27"; then
           echo "::error::This project requires Xcode 27; the runner has no Xcode 27 installation."
           exit 1
         fi
-        selected=$(printf '%s\n' "${candidates[@]}" | sort -V | tail -n 1)
-        sudo xcode-select -s "$selected/Contents/Developer"
         xcodebuild -version
 
     - name: Validate metadata and analyze release builds
