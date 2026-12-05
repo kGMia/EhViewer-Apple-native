@@ -1373,15 +1373,16 @@ struct ehviewer_appleTests {
     }
 
     @Test @MainActor func errorHandlerSingleClaimPreventsDuplicateMultiWindowAlerts() {
+        let handler = ErrorHandler(notificationCenter: NotificationCenter())
         let error = URLError(.timedOut)
-        ErrorHandler.shared.handle(error, context: "UnitTest")
-        let id = ErrorHandler.shared.currentError?.id
+        handler.handle(error, context: "UnitTest")
+        let id = handler.currentError?.id
         #expect(id != nil)
         if let id {
-            #expect(ErrorHandler.shared.consumeErrorIfAvailable(id) == true)
-            #expect(ErrorHandler.shared.consumeErrorIfAvailable(id) == false)
+            #expect(handler.consumeErrorIfAvailable(id) == true)
+            #expect(handler.consumeErrorIfAvailable(id) == false)
         }
-        ErrorHandler.shared.currentError = nil
+        handler.currentError = nil
     }
 
     @Test func databasePoolMixedQoSAccessesStayAtUserInitiatedFloor() async throws {

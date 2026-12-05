@@ -90,7 +90,12 @@ final class ErrorHandler {
 
     /// 当前待展示的错误 (触发 alert)
     var currentError: AppError?
-    private var unconsumedErrorID: UUID?
+    @ObservationIgnored private var unconsumedErrorID: UUID?
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+    }
 
     /// 原子认领待展示错误，避免多窗口同时弹出重复弹窗
     func consumeErrorIfAvailable(_ id: UUID) -> Bool {
@@ -117,7 +122,7 @@ final class ErrorHandler {
         unconsumedErrorID = appError.id
         // 通过 Notification 通知 GlobalErrorBoundary 展示错误
         // 避免 @Observable 观察链导致渲染循环
-        NotificationCenter.default.post(name: .ehGlobalError, object: appError)
+        notificationCenter.post(name: .ehGlobalError, object: appError)
     }
 
     /// 静默处理 (仅记日志, 不弹窗)
