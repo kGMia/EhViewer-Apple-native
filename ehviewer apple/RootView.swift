@@ -508,7 +508,14 @@ final class AppState {
     }
 
     func signOut() {
+        EhCredentialStore.clear()
         Task { await EhCookieManager.shared.signOut() }
+        FavoriteMetadataIndexService.shared.invalidateForAccountChange()
+        AppSettings.shared.gallerySite = .eHentai
+        AppSettings.shared.isLogin = false
+        AppSettings.shared.displayName = nil
+        AppSettings.shared.userId = nil
+        AppSettings.shared.avatar = nil
         isSignedIn = false
     }
 }

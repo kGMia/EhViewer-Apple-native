@@ -162,20 +162,22 @@ public actor EhAPI {
             return try await executeWithRetry(for: request, maxRetries: Self.maxRetries) {
                 try await self.session.data(for: request)
             }
-        } catch let error where Self.shouldTryDirectFallback(error) {
-            // 主要路径失败 → 尝试域名前置直连 (对应 Android 内置 DNS)
+        } catch let error where Self.shouldTryDirectFallback(for: request, error: error) {
+            // 主要路径失败 → 仅对幂等请求尝试域名前置直连 (对应 Android 内置 DNS)
             do {
                 return try await attemptDomainFronting(for: request, using: directSession, originalError: error)
             } catch {
                 // 域名前置也失败 → 最后尝试离线缓存回退
-                if let cachedResponse = offlineCacheFallback(for: request) {
+                if Self.isIdempotentMethod(request.httpMethod),
+                   let cachedResponse = offlineCacheFallback(for: request) {
                     return cachedResponse
                 }
                 throw error
             }
         } catch let error as URLError where error.code == .notConnectedToInternet {
-            // 明确离线 → 直接查缓存
-            if let cachedResponse = offlineCacheFallback(for: request) {
+            // 明确离线 → 仅 GET/HEAD 查缓存
+            if Self.isIdempotentMethod(request.httpMethod),
+               let cachedResponse = offlineCacheFallback(for: request) {
                 return cachedResponse
             }
             throw error
@@ -196,7 +198,7 @@ public actor EhAPI {
             return try await executeWithRetry(for: request, maxRetries: Self.maxRetries) {
                 try await self.imageSession.data(for: request)
             }
-        } catch let error where Self.shouldTryDirectFallback(error) {
+        } catch let error where Self.shouldTryDirectFallback(for: request, error: error) {
             return try await attemptDomainFronting(for: request, using: directImageSession, originalError: error)
         }
     }
@@ -235,7 +237,19 @@ public actor EhAPI {
         throw originalError
     }
 
-    /// 判断是否应该尝试域名前置直连回退
+    /// 仅 GET / HEAD 视为幂等请求，可安全重试或回退直连；POST 等写操作绝不自动重发
+    public static func isIdempotentMethod(_ method: String?) -> Bool {
+        let normalized = (method ?? "GET").uppercased()
+        return normalized == "GET" || normalized == "HEAD"
+    }
+
+    /// 判断是否应该尝试域名前置直连回退（仅允许幂等请求，防止 POST 评论/投票/收藏重复提交）
+    public static func shouldTryDirectFallback(for request: URLRequest, error: Error) -> Bool {
+        guard isIdempotentMethod(request.httpMethod) else { return false }
+        return shouldTryDirectFallback(error)
+    }
+
+    /// 判断错误类型是否适合尝试域名前置直连回退
     private static func shouldTryDirectFallback(_ error: Error) -> Bool {
         guard let urlError = error as? URLError else { return false }
         switch urlError.code {

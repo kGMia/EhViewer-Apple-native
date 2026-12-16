@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import EhAPI
+import EhCookie
 import EhDatabase
 import EhModels
 import EhSettings
@@ -18,6 +19,9 @@ final class FavoriteMetadataIndexService {
         case failed(String)
     }
 
+    private static let activeAccountDefaultsKey = "favoriteMetadataIndex.activeAccount"
+    private static let lastSyncKeyPrefix = "favoriteMetadataIndex.lastSync."
+
     private(set) var isSyncing = false
     private(set) var indexedCount = 0
     private(set) var completedPages = 0
@@ -27,12 +31,71 @@ final class FavoriteMetadataIndexService {
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private let refreshInterval: TimeInterval = 6 * 60 * 60
 
+    static func currentAccountKey() -> String {
+        if let memberId = EhCookieManager.shared.memberId, !memberId.isEmpty {
+            return "uid:\(memberId)"
+        }
+        if let userId = AppSettings.shared.userId, !userId.isEmpty {
+            return "uid:\(userId)"
+        }
+        return "anonymous"
+    }
+
+    /// Ensures the local cloud-favorite metadata cache belongs to `accountKey`.
+    /// When the active account changes (switch or sign-out), stale rows from the
+    /// previous account are cleared immediately so they are never leaked.
+    @discardableResult
+    func ensureAccountScope(
+        accountKey: String = FavoriteMetadataIndexService.currentAccountKey(),
+        database: EhDatabase = .shared,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let previousAccount = defaults.string(forKey: Self.activeAccountDefaultsKey)
+        guard previousAccount != accountKey else { return false }
+
+        try? database.clearAllFavoriteMetadata()
+        Self.clearLastSyncTimestamps(in: defaults)
+        defaults.set(accountKey, forKey: Self.activeAccountDefaultsKey)
+        indexedCount = 0
+        completedPages = 0
+        lastError = nil
+        revision &+= 1
+        return true
+    }
+
+    /// Cancels any in-flight sync and wipes cached cloud-favorite metadata when
+    /// signing out or switching accounts.
+    func invalidateForAccountChange(
+        database: EhDatabase = .shared,
+        defaults: UserDefaults = .standard
+    ) {
+        syncTask?.cancel()
+        syncTask = nil
+        try? database.clearAllFavoriteMetadata()
+        Self.clearLastSyncTimestamps(in: defaults)
+        defaults.removeObject(forKey: Self.activeAccountDefaultsKey)
+        indexedCount = 0
+        completedPages = 0
+        lastError = nil
+        revision &+= 1
+    }
+
+    private static func clearLastSyncTimestamps(in defaults: UserDefaults) {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(lastSyncKeyPrefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     @discardableResult
     func syncIfNeeded(force: Bool = false) async -> SyncOutcome {
         guard !Task.isCancelled else { return .cancelled }
         guard !isSyncing else { return .busy }
+
+        let accountKey = Self.currentAccountKey()
+        ensureAccountScope(accountKey: accountKey)
+
         let site = AppSettings.shared.gallerySite
-        let defaultsKey = "favoriteMetadataIndex.lastSync.\(site.rawValue)"
+        let defaultsKey = "\(Self.lastSyncKeyPrefix)\(accountKey).\(site.rawValue)"
         let lastSync = UserDefaults.standard.object(forKey: defaultsKey) as? Date
         let siteValue = site.rawValue
         let existingCount = await Task.detached(priority: .utility) {
@@ -40,6 +103,7 @@ final class FavoriteMetadataIndexService {
         }.value
         guard !Task.isCancelled else { return .cancelled }
         guard !isSyncing else { return .busy }
+        guard Self.currentAccountKey() == accountKey else { return .cancelled }
         indexedCount = existingCount
         guard force || existingCount == 0 || lastSync.map({ Date().timeIntervalSince($0) > refreshInterval }) != false else {
             return .unchanged
@@ -60,8 +124,10 @@ final class FavoriteMetadataIndexService {
 
             while visited.insert(href).inserted, completedPages < 2_000 {
                 try Task.checkCancellation()
+                guard Self.currentAccountKey() == accountKey else { return .cancelled }
                 let result = try await EhAPI.shared.getGalleryList(url: href)
                 try Task.checkCancellation()
+                guard Self.currentAccountKey() == accountKey else { return .cancelled }
 
                 let records = result.galleries.map { gallery in
                     defer { serverOrder += 1 }
@@ -91,6 +157,7 @@ final class FavoriteMetadataIndexService {
             // final page. Never prune the previous index in that situation.
             guard reachedEnd else { throw URLError(.badServerResponse) }
             try Task.checkCancellation()
+            guard Self.currentAccountKey() == accountKey else { return .cancelled }
             try await Task.detached(priority: .utility) {
                 try EhDatabase.shared.finishFavoriteMetadataSync(site: site.rawValue, syncID: syncID)
             }.value

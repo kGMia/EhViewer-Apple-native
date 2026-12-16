@@ -60,40 +60,79 @@ private struct QoSAlignedDatabaseAccess: Sendable {
 // 使用 GRDB.swift 替代 Android GreenDAO
 
 public final class EhDatabase: Sendable {
+    /// 安全隔离损坏的数据库文件：通过同卷原子移动至带时间戳的备份目录，
+    /// 绝不在备份/移动失败时删除原数据库文件。
+    /// 返回备份目录 URL；若移动失败返回 nil（原文件保持完整不动）。
+    @discardableResult
+    public static func safelyQuarantineDatabaseFiles(
+        at dbPath: String,
+        backupParentDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let dbURL = URL(fileURLWithPath: dbPath)
+        let parentDir = backupParentDirectory ?? dbURL.deletingLastPathComponent()
+        let fileName = dbURL.lastPathComponent
+        let suffixes = ["", "-wal", "-shm"]
+        let existingSuffixes = suffixes.filter { fileManager.fileExists(atPath: dbPath + $0) }
+        guard !existingSuffixes.isEmpty else { return nil }
+
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let backupDir = parentDir.appendingPathComponent(
+            "\(fileName).corrupted_backup_\(timestamp)_\(UUID().uuidString.prefix(6))",
+            isDirectory: true
+        )
+        do {
+            try fileManager.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        } catch {
+            print("[EhDatabase] ⚠️ 创建数据库备份目录失败，保留原数据库并进入降级模式: \(error)")
+            return nil
+        }
+
+        var movedPairs: [(source: URL, dest: URL)] = []
+        do {
+            for suffix in existingSuffixes {
+                let src = URL(fileURLWithPath: dbPath + suffix)
+                let dst = backupDir.appendingPathComponent(fileName + suffix)
+                try fileManager.moveItem(at: src, to: dst)
+                movedPairs.append((src, dst))
+            }
+            return backupDir
+        } catch {
+            // 回滚任何已移动的文件，保证原库状态完整
+            for pair in movedPairs.reversed() {
+                try? fileManager.moveItem(at: pair.dest, to: pair.source)
+            }
+            try? fileManager.removeItem(at: backupDir)
+            print("[EhDatabase] ⚠️ 数据库隔离备份失败，已回滚并保留原文件: \(error)")
+            return nil
+        }
+    }
+
     public static let shared: EhDatabase = {
         do {
             return try EhDatabase()
         } catch {
-            // 数据库初始化失败时备份旧数据库后重建
-            print("[EhDatabase] 初始化失败: \(error)，尝试备份并重建...")
+            // 数据库初始化失败时先原子隔离备份，仅在隔离确认成功后才尝试重建
+            print("[EhDatabase] 初始化失败: \(error)，尝试安全隔离备份...")
             let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             let dbPath = docsDir.appendingPathComponent("eh.sqlite").path
 
-            // 备份损坏的数据库（保留最近一次，用户可自行恢复）
-            let backupPath = docsDir.appendingPathComponent("eh.sqlite.corrupted_backup").path
-            try? FileManager.default.removeItem(atPath: backupPath) // 清理旧备份
-            try? FileManager.default.copyItem(atPath: dbPath, toPath: backupPath)
-            // 同时备份 WAL 和 SHM 文件
-            try? FileManager.default.copyItem(atPath: dbPath + "-wal", toPath: backupPath + "-wal")
-            try? FileManager.default.copyItem(atPath: dbPath + "-shm", toPath: backupPath + "-shm")
-            print("[EhDatabase] 已备份损坏数据库至 eh.sqlite.corrupted_backup")
-
-            // 删除原数据库及附属文件
-            try? FileManager.default.removeItem(atPath: dbPath)
-            try? FileManager.default.removeItem(atPath: dbPath + "-wal")
-            try? FileManager.default.removeItem(atPath: dbPath + "-shm")
+            if let backupDir = safelyQuarantineDatabaseFiles(at: dbPath) {
+                print("[EhDatabase] 已安全隔离原数据库至 \(backupDir.lastPathComponent)")
+                do {
+                    return try EhDatabase()
+                } catch {
+                    print("[EhDatabase] ⚠️ 重建仍失败: \(error)，使用内存数据库降级运行")
+                }
+            } else {
+                print("[EhDatabase] ⚠️ 无法安全备份原数据库，跳过重建并直接进入内存降级模式以保护用户数据")
+            }
 
             do {
-                return try EhDatabase()
+                return try EhDatabase(inMemory: true)
             } catch {
-                // 二次失败也不 fatalError（可能磁盘满），返回内存数据库作为降级模式
-                print("[EhDatabase] ⚠️ 重建仍失败: \(error)，使用内存数据库降级运行")
-                do {
-                    return try EhDatabase(inMemory: true)
-                } catch {
-                    // 内存数据库也失败的唯一可能是 migrate 代码本身有 bug
-                    fatalError("[EhDatabase] 内存数据库初始化失败，这是代码 bug: \(error)")
-                }
+                // 内存数据库也失败的唯一可能是 migrate 代码本身有 bug
+                fatalError("[EhDatabase] 内存数据库初始化失败，这是代码 bug: \(error)")
             }
         }
     }()
@@ -397,34 +436,52 @@ public final class EhDatabase: Sendable {
         }
     }
 
+    public func deleteSyncTombstones(_ keys: [String]) throws {
+        guard !keys.isEmpty else { return }
+        try dbQueue.write { db in
+            for key in keys {
+                try Self.deleteTombstone(db: db, key: key)
+            }
+        }
+    }
+
     public func mergeSyncTombstones(
         _ remote: [String: TimeInterval],
-        retentionSeconds: TimeInterval = 90 * 86400
+        retentionSeconds: TimeInterval = 90 * 86400,
+        isKeyEnabled: (String) -> Bool = { _ in true }
     ) throws -> [String: TimeInterval] {
         let cutoff = Date().timeIntervalSince1970 - retentionSeconds
         return try dbQueue.write { db in
             let rows = try Row.fetchAll(db, sql: "SELECT entityKey, deletedAt FROM syncTombstone")
-            var merged: [String: TimeInterval] = [:]
-            merged.reserveCapacity(rows.count + remote.count)
+            var localRetained: [String: TimeInterval] = [:]
+            var snapshotTombstones: [String: TimeInterval] = [:]
+            localRetained.reserveCapacity(rows.count + remote.count)
+            snapshotTombstones.reserveCapacity(rows.count + remote.count)
+
             for row in rows {
                 let key: String = row["entityKey"]
                 let deletedAt: TimeInterval = row["deletedAt"]
-                if deletedAt >= cutoff {
-                    merged[key] = max(merged[key] ?? 0, deletedAt)
+                guard deletedAt >= cutoff else { continue }
+                localRetained[key] = max(localRetained[key] ?? 0, deletedAt)
+                if isKeyEnabled(key) {
+                    snapshotTombstones[key] = max(snapshotTombstones[key] ?? 0, deletedAt)
                 }
             }
             for (key, deletedAt) in remote where deletedAt >= cutoff {
-                merged[key] = max(merged[key] ?? 0, deletedAt)
+                snapshotTombstones[key] = max(snapshotTombstones[key] ?? 0, deletedAt)
+                if isKeyEnabled(key) {
+                    localRetained[key] = max(localRetained[key] ?? 0, deletedAt)
+                }
             }
 
             try db.execute(sql: "DELETE FROM syncTombstone")
-            for (key, deletedAt) in merged {
+            for (key, deletedAt) in localRetained {
                 try db.execute(
                     sql: "INSERT INTO syncTombstone (entityKey, deletedAt) VALUES (?, ?)",
                     arguments: [key, deletedAt]
                 )
             }
-            return merged
+            return snapshotTombstones
         }
     }
 
@@ -656,6 +713,12 @@ public final class EhDatabase: Sendable {
             try FavoriteMetadataRecord
                 .filter(Column("site") == site && Column("syncID") != syncID)
                 .deleteAll(db)
+        }
+    }
+
+    public func clearAllFavoriteMetadata() throws {
+        _ = try dbQueue.write { db in
+            try FavoriteMetadataRecord.deleteAll(db)
         }
     }
 

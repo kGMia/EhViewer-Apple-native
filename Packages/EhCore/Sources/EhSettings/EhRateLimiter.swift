@@ -18,53 +18,67 @@ public actor EhRateLimiter {
     // MARK: - Token Bucket (API)
 
     /// 桶容量 (burst 上限)
-    private let apiBurstCapacity: Double = 3.0
+    private let apiBurstCapacity: Double
     /// 每秒填充速率 (tokens/sec)
-    private let apiRefillRate: Double = 2.0
-    /// 当前可用 token 数
-    private var apiTokens: Double = 3.0
+    private let apiRefillRate: Double
+    /// 当前可用 token 数（允许负值表示已预占的未来槽位，防止并发调用同时放行）
+    private var apiTokens: Double
     /// 上次填充时间
-    private var apiLastRefill: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var apiLastRefill: CFAbsoluteTime
 
     // MARK: - Semaphore (Image Downloads)
 
     /// 全局最大并发图片下载数
-    private let maxImageConcurrent = 5
+    private let maxImageConcurrent: Int
     /// 当前活跃下载数
     private var activeImageCount = 0
     /// 等待队列 — FIFO
     private var imageWaiters: [CheckedContinuation<Void, Never>] = []
 
+    public init(
+        apiBurstCapacity: Double = 3.0,
+        apiRefillRate: Double = 2.0,
+        maxImageConcurrent: Int = 5
+    ) {
+        self.apiBurstCapacity = max(1.0, apiBurstCapacity)
+        self.apiRefillRate = max(0.1, apiRefillRate)
+        self.apiTokens = self.apiBurstCapacity
+        self.apiLastRefill = CFAbsoluteTimeGetCurrent()
+        self.maxImageConcurrent = max(1, maxImageConcurrent)
+    }
+
     // MARK: - API Slot
 
-    /// 等待直到可用 API token — 每次调用消耗 1 token
-    /// 如果桶空则休眠直到填充足够的 token (带随机抖动防止 thundering herd)
+    /// 等待直到可用 API token — 每次调用先原子预占 1 token，再按赤字排队等待
+    /// 即使高并发同时进入，也会按 `apiRefillRate` 严格错峰放行，避免 thundering herd
     public func waitApiSlot() async {
         refillApiTokens()
 
-        if apiTokens >= 1.0 {
-            apiTokens -= 1.0
+        // 先预占 1 个槽位；若仍有余量直接放行
+        apiTokens -= 1.0
+        if apiTokens >= 0.0 {
             return
         }
 
-        // 计算需要等待的时间
-        let deficit = 1.0 - apiTokens
+        // 计算该调用专属的等待时长（仅叠加微小正向抖动，避免低于限速下限）
+        let deficit = -apiTokens
         let waitSeconds = deficit / apiRefillRate
-        // 添加 ±20% 随机抖动
-        let jitter = waitSeconds * Double.random(in: -0.2...0.2)
-        let totalWait = max(0.05, waitSeconds + jitter)
+        let jitter = Double.random(in: 0.0...min(0.05, 0.05 / apiRefillRate))
+        let totalWait = waitSeconds + jitter
 
-        try? await Task.sleep(nanoseconds: UInt64(totalWait * 1_000_000_000))
-
-        // 休眠后重新填充并消耗
-        refillApiTokens()
-        apiTokens = max(0, apiTokens - 1.0)
+        do {
+            try await Task.sleep(nanoseconds: UInt64(totalWait * 1_000_000_000))
+        } catch {
+            // 等待期间任务被取消，退还预占的槽位
+            refillApiTokens()
+            apiTokens = min(apiBurstCapacity, apiTokens + 1.0)
+        }
     }
 
     /// 根据经过的时间填充 token
     private func refillApiTokens() {
         let now = CFAbsoluteTimeGetCurrent()
-        let elapsed = now - apiLastRefill
+        let elapsed = max(0, now - apiLastRefill)
         apiLastRefill = now
         apiTokens = min(apiBurstCapacity, apiTokens + elapsed * apiRefillRate)
     }

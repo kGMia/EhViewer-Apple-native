@@ -75,6 +75,16 @@ private actor GalleryUpdateResponseGate {
     }
 }
 
+private final class LockedTestBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: T
+    init(_ value: T) { storage = value }
+    var value: T {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+}
+
 @Suite(.serialized)
 struct ehviewer_appleTests {
     @Test func previewThumbnailHeightCapsTallImagesAndHandlesInvalidRatios() {
@@ -351,19 +361,19 @@ struct ehviewer_appleTests {
     @Test @MainActor
     func imageQuotaRejectsLateAccountResponse() async {
         let gate = GalleryUpdateResponseGate()
-        var identity = "old"
-        var calls = 0
+        let identity = LockedTestBox("old")
+        let calls = LockedTestBox(0)
         let vm = ImageQuotaViewModel(loader: {
-            calls += 1
-            if calls == 1 {
+            calls.value += 1
+            if calls.value == 1 {
                 await gate.holdResponse()
                 return HomeDetail(currentUsed: 90, totalLimit: 100)
             }
             return HomeDetail(currentUsed: 10, totalLimit: 100)
-        }, context: { identity })
+        }, context: { identity.value })
         let old = vm.refresh()
         await gate.waitForRequest()
-        identity = "new"
+        identity.value = "new"
         vm.invalidateIfNeeded()
         await vm.refresh().value
         await gate.releaseResponse()
@@ -474,10 +484,10 @@ struct ehviewer_appleTests {
     @Test @MainActor
     func galleryUpdateOldAccountCannotOverwriteNewRun() async {
         let gate = GalleryUpdateResponseGate()
-        var identity = "first"
+        let identity = LockedTestBox("first")
         let checker = GalleryUpdateChecker(dependencies: .init(
-            context: { identity },
-            load: { _ in .init(galleries: [GalleryInfo(gid: identity == "first" ? 1 : 2, token: "test")]) },
+            context: { identity.value },
+            load: { _ in .init(galleries: [GalleryInfo(gid: identity.value == "first" ? 1 : 2, token: "test")]) },
             check: { batch, _ in
                 if batch.first?.gid == 1 { await gate.holdResponse() }
                 return batch.map { GalleryVersionCheck(gallery: $0, latest: GalleryInfo(gid: $0.gid + 100, token: "new")) }
@@ -486,7 +496,7 @@ struct ehviewer_appleTests {
         ))
         let first = checker.start()
         await gate.waitForRequest()
-        identity = "second"
+        identity.value = "second"
         checker.invalidateIfNeeded()
         #expect(checker.phase == .idle && checker.updates.isEmpty)
         await checker.start()?.value
@@ -495,7 +505,7 @@ struct ehviewer_appleTests {
         #expect(checker.phase == .finished)
         #expect(checker.checkedCount == 1)
         #expect(checker.updates.map(\.gallery.gid) == [2])
-        identity = "third"
+        identity.value = "third"
         #expect(checker.resume() == nil)
         #expect(checker.phase == .idle && checker.updates.isEmpty)
     }
@@ -1417,6 +1427,326 @@ struct ehviewer_appleTests {
                 #expect(count >= 10)
             }
         }
+    }
+
+    // MARK: - Stability & Data Safety Regression Tests
+
+    @Test func databaseQuarantinePreservesFilesWhenBackupFailsAndMovesOnSuccess() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhDatabaseQuarantine-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("eh.sqlite")
+        let walURL = tempDir.appendingPathComponent("eh.sqlite-wal")
+        let shmURL = tempDir.appendingPathComponent("eh.sqlite-shm")
+        let payload = Data("important-user-data".utf8)
+        try payload.write(to: dbURL)
+        try Data("wal".utf8).write(to: walURL)
+        try Data("shm".utf8).write(to: shmURL)
+
+        // 使用普通文件路径作为备份父目录，模拟备份目录创建失败：原文件必须完整保留
+        let blockingFile = tempDir.appendingPathComponent("not_a_directory")
+        try Data("block".utf8).write(to: blockingFile)
+        let failedBackup = EhDatabase.safelyQuarantineDatabaseFiles(
+            at: dbURL.path,
+            backupParentDirectory: blockingFile
+        )
+        #expect(failedBackup == nil)
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        #expect(FileManager.default.fileExists(atPath: walURL.path))
+        #expect(FileManager.default.fileExists(atPath: shmURL.path))
+        #expect(try Data(contentsOf: dbURL) == payload)
+
+        // 备份父目录可用时：原子移动三件套至隔离备份目录
+        let backupDir = try #require(EhDatabase.safelyQuarantineDatabaseFiles(at: dbURL.path))
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path))
+        #expect(!FileManager.default.fileExists(atPath: walURL.path))
+        #expect(!FileManager.default.fileExists(atPath: shmURL.path))
+        #expect(try Data(contentsOf: backupDir.appendingPathComponent("eh.sqlite")) == payload)
+        #expect(FileManager.default.fileExists(atPath: backupDir.appendingPathComponent("eh.sqlite-wal").path))
+        #expect(FileManager.default.fileExists(atPath: backupDir.appendingPathComponent("eh.sqlite-shm").path))
+    }
+
+    @Test func downloadRedundancyVerificationIgnoresNonEhViewerDirectories() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhRedundancyVerify-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. 普通用户文件夹（即使形如 2025-vacation）无 .ehviewer 元数据，绝不能被识别为冗余下载
+        let userFolder = tempDir.appendingPathComponent("2025-vacation", isDirectory: true)
+        try FileManager.default.createDirectory(at: userFolder, withIntermediateDirectories: true)
+        #expect(DownloadManager.verifiedDownloadGalleryGID(in: userFolder) == nil)
+
+        // 2. 元数据 gid 与目录名前缀不匹配，拒绝清理
+        let mismatchedFolder = tempDir.appendingPathComponent("12345-mismatched", isDirectory: true)
+        try FileManager.default.createDirectory(at: mismatchedFolder, withIntermediateDirectories: true)
+        SpiderInfoFile.write(SpiderInfo(gid: 99999, token: "abcdef1234", pages: 5), to: mismatchedFolder)
+        #expect(DownloadManager.verifiedDownloadGalleryGID(in: mismatchedFolder) == nil)
+
+        // 3. 合法 .ehviewer 且 gid 与目录前缀一致，返回对应 gid
+        let validFolder = tempDir.appendingPathComponent("12345-valid-gallery", isDirectory: true)
+        try FileManager.default.createDirectory(at: validFolder, withIntermediateDirectories: true)
+        SpiderInfoFile.write(SpiderInfo(gid: 12345, token: "abcdef1234", pages: 10), to: validFolder)
+        #expect(DownloadManager.verifiedDownloadGalleryGID(in: validFolder) == 12345)
+    }
+
+    @Test func iCloudSyncAbortsWithoutOverwritingCorruptedRemoteSnapshot() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhICloudCorrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let snapshotURL = tempDir.appendingPathComponent("ehviewer_sync_snapshot_v1.json")
+        let corruptedBytes = Data("{{{corrupted-cloud-snapshot".utf8)
+        try corruptedBytes.write(to: snapshotURL)
+
+        let db = try EhDatabase(inMemory: true)
+        let input = ICloudSyncMergeInput(
+            includeSettings: true,
+            includeHistory: true,
+            includeFavorites: true,
+            includeQuickSearches: true,
+            historyLimit: 100,
+            localSettingsUpdatedAt: 0,
+            localSettingsJSONData: nil,
+            localBlockedTags: [],
+            localTagTombstones: [:],
+            localTagAddedAt: [:],
+            localReadingProgress: [:]
+        )
+
+        do {
+            _ = try await ICloudSyncManager.syncSnapshotAtDirectory(tempDir, database: db, input: input)
+            Issue.record("Expected corruptedRemoteSnapshot error")
+        } catch is ICloudSyncError {
+            // 预期中止写入，云端原文件必须毫发无损
+        }
+        #expect(try Data(contentsOf: snapshotURL) == corruptedBytes)
+
+        // 未来更高版本快照也应拒绝降级覆盖
+        let futureSnapshot = ICloudSyncSnapshot(schemaVersion: ICloudSyncSnapshot.currentSchemaVersion + 10)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let futureBytes = try encoder.encode(futureSnapshot)
+        try futureBytes.write(to: snapshotURL)
+        do {
+            _ = try await ICloudSyncManager.syncSnapshotAtDirectory(tempDir, database: db, input: input)
+            Issue.record("Expected unsupportedSchemaVersion error")
+        } catch is ICloudSyncError {
+            // 预期拒绝覆盖
+        }
+        #expect(try Data(contentsOf: snapshotURL) == futureBytes)
+    }
+
+    @Test @MainActor func favoriteMetadataIndexClearsOnAccountSwitch() throws {
+        let db = try EhDatabase(inMemory: true)
+        let suiteName = "EhFavScopeTest-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let service = FavoriteMetadataIndexService()
+        _ = service.ensureAccountScope(accountKey: "uid:1001", database: db, defaults: defaults)
+        let rec = GalleryInfo(gid: 777, token: "tok", title: "Account A Fav")
+            .favoriteMetadataRecord(site: .eHentai, serverOrder: 0, syncID: "s1")
+        try db.saveFavoriteMetadataPage([rec])
+        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue) == 1)
+
+        // 同一账号不应清空索引
+        #expect(!service.ensureAccountScope(accountKey: "uid:1001", database: db, defaults: defaults))
+        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue) == 1)
+
+        // 切换到另一个账号后，旧账号云收藏索引必须被清空
+        #expect(service.ensureAccountScope(accountKey: "uid:2002", database: db, defaults: defaults))
+        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue) == 0)
+    }
+
+    @Test func spiderQueenCancelAllStopsRemainingBatchPages() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhSpiderCancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let gallery = GalleryInfo(gid: 88801, token: "tok", title: "Cancel Test", pages: 10)
+        let info = SpiderInfo(gid: 88801, token: "tok", pages: 10)
+        let completed = LockedTestBox<[Int]>([])
+        let gate = GalleryUpdateResponseGate()
+
+        let queen = SpiderQueen(
+            galleryInfo: gallery,
+            spiderInfo: info,
+            mode: .download,
+            downloadDir: tempDir,
+            customPageLoader: { index in
+                if index == 0 {
+                    completed.value.append(index)
+                    Task { await gate.holdResponse() }
+                    return "file:///page0.jpg"
+                }
+                try await Task.sleep(for: .milliseconds(250))
+                try Task.checkCancellation()
+                completed.value.append(index)
+                return "file:///page\(index).jpg"
+            }
+        )
+
+        let downloadTask = Task { await queen.startDownload() }
+        await gate.waitForRequest()
+        await queen.cancelAll()
+        await gate.releaseResponse()
+        await downloadTask.value
+
+        #expect(completed.value.contains(0))
+        #expect(completed.value.count < 10)
+    }
+
+    @Test func downloadAndSpiderDenShareUnifiedLongTitleDirectoryName() {
+        let longTitle = String(repeating: "A", count: 125)
+        let dmName = DownloadManager.galleryDirectoryName(gid: 123456, title: longTitle)
+        let denName = SpiderDen.galleryDirectoryName(gid: 123456, title: longTitle)
+        #expect(dmName == denName)
+        let baseDir = FileManager.default.temporaryDirectory
+        let denURL = SpiderDen.getGalleryDownloadDir(gid: 123456, title: longTitle, baseDirectory: baseDir)
+        #expect(denURL.lastPathComponent == dmName)
+    }
+
+    @Test func ehAPIDirectFallbackRejectsNonIdempotentPostRequests() throws {
+        let url = try #require(URL(string: "https://e-hentai.org/api.php"))
+        var getRequest = URLRequest(url: url)
+        getRequest.httpMethod = "GET"
+        var postRequest = URLRequest(url: url)
+        postRequest.httpMethod = "POST"
+
+        let timeout = URLError(.timedOut)
+        let connLost = URLError(.cannotConnectToHost)
+        #expect(EhAPI.shouldTryDirectFallback(for: getRequest, error: timeout))
+        #expect(!EhAPI.shouldTryDirectFallback(for: postRequest, error: timeout))
+        #expect(!EhAPI.shouldTryDirectFallback(for: postRequest, error: connLost))
+    }
+
+    @Test func spiderDenOriginalDownloadDoesNotCopyScaledCache() async throws {
+        let gid = -Int64.random(in: 1000...Int64.max)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhOriginalCache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        SpiderDen.initialize()
+        defer {
+            SpiderDen.clearCache(forGid: gid, pages: 2)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let scaledData = Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02])
+        let originalData = Data([0x89, 0x50, 0x4E, 0x47, 0x09, 0x09, 0x09, 0x09])
+        #expect(SpiderDen.cacheImageData(scaledData, gid: gid, page: 0, original: false))
+        #expect(SpiderDen.cacheImageData(scaledData, gid: gid, page: 1, original: false))
+        #expect(SpiderDen.cacheImageData(originalData, gid: gid, page: 1, original: true))
+
+        let den = SpiderDen(galleryInfo: GalleryInfo(gid: gid, token: "tok", title: "Orig"), downloadDir: tempDir)
+        await den.setMode(.download)
+
+        // 第 0 页仅有缩放缓存时，开启原图下载绝不能误复用缩放缓存
+        #expect(await den.contain(index: 0, preferOriginal: true) == false)
+        // 第 1 页同时存在缩放与原图缓存时，开启原图下载必须保存原图字节
+        #expect(await den.contain(index: 1, preferOriginal: true) == true)
+        #expect(await den.read(index: 1) == originalData)
+    }
+
+    @Test func iCloudSyncDisabledQuickSearchDoesNotWriteTombstones() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhICloudCategory-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let db = try EhDatabase(inMemory: true)
+        try db.insertQuickSearch(QuickSearchRecord(name: "LocalOnly", keyword: "artist:secret"))
+        let saved = try db.getAllQuickSearches()
+        let id = try #require(saved.first?.id)
+        try db.deleteQuickSearch(id: id)
+        #expect(try db.getAllSyncTombstones().keys.contains { $0.hasPrefix("qs:") })
+
+        let input = ICloudSyncMergeInput(
+            includeSettings: false,
+            includeHistory: true,
+            includeFavorites: true,
+            includeQuickSearches: false,
+            historyLimit: 100,
+            localSettingsUpdatedAt: 0,
+            localSettingsJSONData: nil,
+            localBlockedTags: [],
+            localTagTombstones: [:],
+            localTagAddedAt: [:],
+            localReadingProgress: [:]
+        )
+        _ = try await ICloudSyncManager.syncSnapshotAtDirectory(tempDir, database: db, input: input)
+
+        let snapshotURL = tempDir.appendingPathComponent("ehviewer_sync_snapshot_v1.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let snapshot = try decoder.decode(ICloudSyncSnapshot.self, from: try Data(contentsOf: snapshotURL))
+        #expect(snapshot.tombstones.keys.filter { $0.hasPrefix("qs:") }.isEmpty)
+    }
+
+    @Test func iCloudSyncDeleteReaddKeepsRecordLocallyAndInCloud() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EhICloudReadd-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let snapshotURL = tempDir.appendingPathComponent("ehviewer_sync_snapshot_v1.json")
+
+        // 场景：本地保留旧记录 (t=100)，云端已有删除墓碑 (t=200) 以及之后重新添加的记录 (t=300)
+        let readded = LocalFavoriteRecord(gid: 555, token: "tok", title: "Readded", date: Date(timeIntervalSince1970: 300))
+        let remoteSnapshot = ICloudSyncSnapshot(
+            localFavorites: [readded],
+            tombstones: [EhDatabase.localFavoriteTombstoneKey(gid: 555): 200]
+        )
+        try encoder.encode(remoteSnapshot).write(to: snapshotURL)
+
+        let db = try EhDatabase(inMemory: true)
+        try db.insertLocalFavorite(LocalFavoriteRecord(gid: 555, token: "tok", title: "Old", date: Date(timeIntervalSince1970: 100)))
+
+        let input = ICloudSyncMergeInput(
+            includeSettings: false,
+            includeHistory: false,
+            includeFavorites: true,
+            includeQuickSearches: false,
+            historyLimit: 100,
+            localSettingsUpdatedAt: 0,
+            localSettingsJSONData: nil,
+            localBlockedTags: [],
+            localTagTombstones: [:],
+            localTagAddedAt: [:],
+            localReadingProgress: [:]
+        )
+        _ = try await ICloudSyncManager.syncSnapshotAtDirectory(tempDir, database: db, input: input)
+
+        // 本地与云端均必须保留该条重新添加的记录，且过期墓碑被清理
+        let localAfter = try db.getAllLocalFavorites()
+        #expect(localAfter.map(\.gid) == [555])
+        #expect(localAfter.first?.title == "Readded")
+        #expect(try db.getAllSyncTombstones()[EhDatabase.localFavoriteTombstoneKey(gid: 555)] == nil)
+
+        let cloudAfter = try decoder.decode(ICloudSyncSnapshot.self, from: try Data(contentsOf: snapshotURL))
+        #expect(cloudAfter.localFavorites.map(\.gid) == [555])
+        #expect(cloudAfter.tombstones[EhDatabase.localFavoriteTombstoneKey(gid: 555)] == nil)
+    }
+
+    @Test func rateLimiterPacesConcurrentApiRequests() async {
+        let limiter = EhRateLimiter(apiBurstCapacity: 3, apiRefillRate: 10.0)
+        let start = ContinuousClock.now
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask { await limiter.waitApiSlot() }
+            }
+        }
+        let elapsed = start.duration(to: .now)
+        // 3 个突发令牌立即放行，其余 5 个按 10 req/s 需等待至少 ~500ms
+        #expect(elapsed >= .milliseconds(420))
     }
 
 }

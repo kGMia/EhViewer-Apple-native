@@ -146,31 +146,86 @@ public actor SpiderDen {
         }
     }
 
-    public init(galleryInfo: GalleryInfo) {
+    public init(galleryInfo: GalleryInfo, downloadDir: URL? = nil) {
         self.gid = galleryInfo.gid
-        self.downloadDir = Self.getGalleryDownloadDir(galleryInfo: galleryInfo)
+        self.downloadDir = downloadDir ?? Self.getGalleryDownloadDir(galleryInfo: galleryInfo)
     }
 
-    // MARK: - 下载目录管理
+    // MARK: - 下载目录管理（全应用唯一真相源）
+
+    /// 文件名清理 (移除非法字符并截断标题至 128 字符)
+    public static func sanitizeFilename(_ name: String) -> String {
+        let illegal = CharacterSet(charactersIn: "/\\:*?\"<>|")
+        let sanitized = name.components(separatedBy: illegal).joined(separator: "_")
+        let trimmed = sanitized.prefix(128)
+        return String(trimmed).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// 画廊目录名 — 全局唯一命名算法：`{gid}-{sanitizeFilename(title)}`
+    public static func galleryDirectoryName(gid: Int64, title: String) -> String {
+        let sanitized = sanitizeFilename(title)
+        return "\(gid)-\(sanitized)"
+    }
 
     /// 获取画廊下载目录 (对应 Android getGalleryDownloadDir)
+    /// 统一使用 `galleryDirectoryName(gid:title:)`；若磁盘上仅存在旧版整体截断目录则兼容复用。
     public static func getGalleryDownloadDir(galleryInfo: GalleryInfo) -> URL {
-        let baseDir = getDownloadLocation()
-        let dirname = sanitizeFilename("\(galleryInfo.gid)-\(galleryInfo.bestTitle)")
-        return baseDir.appendingPathComponent(dirname)
+        getGalleryDownloadDir(gid: galleryInfo.gid, title: galleryInfo.bestTitle)
     }
 
-    /// 获取下载根目录
-    public static func getDownloadLocation() -> URL {
-        #if os(macOS)
-        // macOS: 支持用户自定义路径
-        if let customPath = UserDefaults.standard.string(forKey: "downloadPath"),
-           !customPath.isEmpty {
-            return URL(fileURLWithPath: customPath)
+    public static func getGalleryDownloadDir(gid: Int64, title: String, baseDirectory: URL? = nil) -> URL {
+        let baseDir = baseDirectory ?? getDownloadLocation()
+        let canonical = baseDir.appendingPathComponent(galleryDirectoryName(gid: gid, title: title))
+        if FileManager.default.fileExists(atPath: canonical.path) {
+            return canonical
         }
-        #endif
+        let legacyName = sanitizeFilename("\(gid)-\(title)")
+        if legacyName != canonical.lastPathComponent {
+            let legacyURL = baseDir.appendingPathComponent(legacyName)
+            if FileManager.default.fileExists(atPath: legacyURL.path) {
+                return legacyURL
+            }
+        }
+        return canonical
+    }
+
+    /// 获取下载根目录（统一解析安全作用域书签与自定义路径）
+    public static func getDownloadLocation() -> URL {
+        if let custom = SpiderDownloadDirectoryResolver.shared.resolve() {
+            return custom
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         return docs.appendingPathComponent("download")
+    }
+
+    /// 保存由系统目录选择器授予的持久访问权限。
+    public static func setDownloadLocation(_ url: URL) throws {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+
+        #if os(macOS)
+        let bookmark = try url.bookmarkData(
+            options: .withSecurityScope,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        #else
+        let bookmark = try url.bookmarkData(
+            options: .minimalBookmark,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        #endif
+        UserDefaults.standard.set(bookmark, forKey: SpiderDownloadDirectoryResolver.bookmarkKey)
+        UserDefaults.standard.set(url.path, forKey: "downloadPath")
+        SpiderDownloadDirectoryResolver.shared.invalidate()
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+
+    public static func resetDownloadLocation() {
+        UserDefaults.standard.removeObject(forKey: SpiderDownloadDirectoryResolver.bookmarkKey)
+        UserDefaults.standard.removeObject(forKey: "downloadPath")
+        SpiderDownloadDirectoryResolver.shared.invalidate()
     }
 
     // MARK: - 模式设置
@@ -241,17 +296,17 @@ public actor SpiderDen {
 
     // MARK: - 缓存键
 
-    /// 生成缓存键 (对应 Android EhCacheKeyFactory.getImageKey)
-    private func cacheKey(for index: Int) -> String {
-        "image_\(gid)_\(index)"
+    /// 生成缓存键 (区分缩放图与原图，避免开启原图下载时误用缩放缓存)
+    private func cacheKey(for index: Int, original: Bool = false) -> String {
+        "\(original ? "original" : "image")_\(gid)_\(index)"
     }
 
     // MARK: - 检查图片是否存在
 
     /// 检查缓存中是否包含图片
-    private func containInCache(index: Int) -> Bool {
+    private func containInCache(index: Int, original: Bool = false) -> Bool {
         guard let cache = Self.readCache else { return false }
-        return cache.contains(key: cacheKey(for: index))
+        return cache.contains(key: cacheKey(for: index, original: original))
     }
 
     /// 检查下载目录中是否包含图片
@@ -261,25 +316,34 @@ public actor SpiderDen {
     }
 
     /// 检查是否包含图片 (对应 Android contain)
-    public func contain(index: Int) -> Bool {
+    public func contain(index: Int, preferOriginal: Bool = AppSettings.shared.downloadOriginImage) -> Bool {
         switch mode {
         case .read:
-            return containInCache(index: index) || containInDownloadDir(index: index)
+            return containInCache(index: index, original: preferOriginal)
+                || (!preferOriginal && containInCache(index: index, original: true))
+                || containInDownloadDir(index: index)
         case .download:
-            return containInDownloadDir(index: index) || copyFromCacheToDownloadDir(index: index)
+            return containInDownloadDir(index: index)
+                || copyFromCacheToDownloadDir(index: index, preferOriginal: preferOriginal)
         }
     }
 
     // MARK: - 缓存到下载目录复制
 
     /// 从缓存复制到下载目录 (对应 Android copyFromCacheToDownloadDir)
+    /// 当开启原图下载时，仅允许复用 `original_` 缓存；若只有缩放缓存则返回 false 以重新拉取原图。
     @discardableResult
-    private func copyFromCacheToDownloadDir(index: Int) -> Bool {
+    private func copyFromCacheToDownloadDir(index: Int, preferOriginal: Bool) -> Bool {
         guard let cache = Self.readCache,
               let dir = getDownloadDir() else { return false }
 
-        let key = cacheKey(for: index)
-        guard let data = cache.getData(forKey: key) else { return false }
+        let data: Data?
+        if preferOriginal {
+            data = cache.getData(forKey: cacheKey(for: index, original: true))
+        } else {
+            data = cache.getData(forKey: cacheKey(for: index, original: false))
+        }
+        guard let data else { return false }
 
         // 检测图片格式
         let ext = detectImageExtension(data: data) ?? ".jpg"
@@ -477,14 +541,81 @@ public actor SpiderDen {
         return nil
     }
 
-    // MARK: - 工具方法
+}
 
-    /// 文件名清理
-    private static func sanitizeFilename(_ name: String) -> String {
-        let illegal = CharacterSet(charactersIn: "/\\:*?\"<>|")
-        let sanitized = name.components(separatedBy: illegal).joined(separator: "_")
-        let trimmed = sanitized.prefix(128)
-        return String(trimmed).trimmingCharacters(in: .whitespaces)
+/// URL bookmark 解析与 security-scope 生命周期集中在一个加锁对象中。
+/// `getDownloadLocation()` 是同步热路径，不能依赖 actor hop。
+private final class SpiderDownloadDirectoryResolver: @unchecked Sendable {
+    static let shared = SpiderDownloadDirectoryResolver()
+    static let bookmarkKey = "downloadDirectoryBookmark"
+
+    private let lock = NSLock()
+    private var cachedBookmark: Data?
+    private var cachedURL: URL?
+    private var holdsSecurityScope = false
+    private var hasResolved = false
+
+    func resolve() -> URL? {
+        let bookmark = UserDefaults.standard.data(forKey: Self.bookmarkKey)
+        lock.lock()
+        defer { lock.unlock() }
+
+        if hasResolved, bookmark == cachedBookmark {
+            return cachedURL
+        }
+        releaseCachedScope()
+        cachedBookmark = bookmark
+        hasResolved = true
+
+        guard let bookmark else {
+            if let path = UserDefaults.standard.string(forKey: "downloadPath"), !path.isEmpty {
+                let url = URL(fileURLWithPath: path, isDirectory: true)
+                cachedURL = url
+                return url
+            }
+            return nil
+        }
+
+        do {
+            var isStale = false
+            #if os(macOS)
+            let url = try URL(
+                resolvingBookmarkData: bookmark,
+                options: .withSecurityScope,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            )
+            #else
+            let url = try URL(
+                resolvingBookmarkData: bookmark,
+                options: [],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            )
+            #endif
+            holdsSecurityScope = url.startAccessingSecurityScopedResource()
+            cachedURL = url
+            return url
+        } catch {
+            cachedURL = nil
+            return nil
+        }
+    }
+
+    func invalidate() {
+        lock.lock()
+        releaseCachedScope()
+        cachedBookmark = nil
+        hasResolved = false
+        lock.unlock()
+    }
+
+    private func releaseCachedScope() {
+        if holdsSecurityScope, let cachedURL {
+            cachedURL.stopAccessingSecurityScopedResource()
+        }
+        holdsSecurityScope = false
+        cachedURL = nil
     }
 }
 

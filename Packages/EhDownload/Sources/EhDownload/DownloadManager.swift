@@ -25,6 +25,7 @@ public actor DownloadManager {
 
     private var downloadQueue: [DownloadTask] = []
     private var activeTask: DownloadTask?
+    private var activeExecutionTask: Task<Void, Never>?
     private let maxConcurrent = 1  // 同一时间只下载一个画廊
     private var isRunning = false
     /// 数据库加载只执行一次；所有会读写队列的公开入口先等待同一个任务，
@@ -35,44 +36,19 @@ public actor DownloadManager {
     /// 下载监听器（用于通知集成）
     public weak var listener: DownloadListener?
 
-    /// 下载目录
+    /// 下载目录（统一委托给 SpiderDen 解析）
     public nonisolated var downloadDirectory: URL {
-        if let custom = DownloadDirectoryResolver.shared.resolve() {
-            return custom
-        }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent("download")
+        SpiderDen.getDownloadLocation()
     }
 
     /// 保存由系统目录选择器授予的持久访问权限。新目录只影响之后的下载；
     /// 既有文件不会被隐式移动，避免跨卷移动失败或造成不可逆的数据改写。
     public nonisolated static func setDownloadDirectory(_ url: URL) throws {
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-
-        #if os(macOS)
-        let bookmark = try url.bookmarkData(
-            options: .withSecurityScope,
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
-        #else
-        let bookmark = try url.bookmarkData(
-            options: .minimalBookmark,
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
-        #endif
-        UserDefaults.standard.set(bookmark, forKey: DownloadDirectoryResolver.bookmarkKey)
-        UserDefaults.standard.set(url.path, forKey: "downloadPath")
-        DownloadDirectoryResolver.shared.invalidate()
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try SpiderDen.setDownloadLocation(url)
     }
 
     public nonisolated static func resetDownloadDirectory() {
-        UserDefaults.standard.removeObject(forKey: DownloadDirectoryResolver.bookmarkKey)
-        UserDefaults.standard.removeObject(forKey: "downloadPath")
-        DownloadDirectoryResolver.shared.invalidate()
+        SpiderDen.resetDownloadLocation()
     }
 
     private init() {
@@ -189,23 +165,45 @@ public actor DownloadManager {
         downloadQueue.sort { ranks[$0.gallery.gid, default: .max] < ranks[$1.gallery.gid, default: .max] }
     }
 
+    /// 从数据库重新同步队列（恢复下载记录后立即刷新内存队列，保留正在运行任务的内存状态）
+    public func reloadQueueFromDatabase() async {
+        await ensureInitialQueueLoaded()
+        guard let records = try? EhDatabase.shared.getAllDownloads() else { return }
+        let existingByGID = Dictionary(uniqueKeysWithValues: downloadQueue.map { ($0.gallery.gid, $0) })
+        downloadQueue = records.map { record in
+            if let existing = existingByGID[record.gid] {
+                return existing
+            }
+            let restoredState = DownloadTaskLifecycle.recoveredState(from: record.state)
+            var task = DownloadTask(gallery: record.galleryInfo, label: record.label, state: restoredState)
+            if restoredState == Self.stateFinish {
+                task.downloadedPages = record.pages
+            }
+            return task
+        }
+    }
+
     /// 暂停下载（仅影响下载中或等待中的任务，不改写已完成或已失败状态）
     public func pauseDownload(gid: Int64) async {
         await ensureInitialQueueLoaded()
-        if activeTask?.gallery.gid == gid {
-            let title = activeTask?.gallery.bestTitle ?? ""
-            if let spider = activeTask?.spider {
-                Task { await spider.cancelAll() }
-            }
-            activeTask?.state = Self.stateNone
-            activeTask = nil
-            await listener?.onDownloadPause(gid: gid, title: title)
-            processQueue()
-        }
         if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
            downloadQueue[index].state == Self.stateDownload || downloadQueue[index].state == Self.stateWait {
             downloadQueue[index].state = Self.stateNone
             try? EhDatabase.shared.updateDownloadState(gid: gid, state: Self.stateNone)
+        }
+        if activeTask?.gallery.gid == gid {
+            let title = activeTask?.gallery.bestTitle ?? ""
+            let spider = activeTask?.spider
+            let execTask = activeExecutionTask
+            activeTask?.state = Self.stateNone
+            activeTask = nil
+            activeExecutionTask = nil
+            execTask?.cancel()
+            if let spider {
+                await spider.cancelAll()
+            }
+            await listener?.onDownloadPause(gid: gid, title: title)
+            processQueue()
         }
     }
 
@@ -214,15 +212,11 @@ public actor DownloadManager {
         await ensureInitialQueueLoaded()
         let pausedGID = activeTask?.gallery.gid
         let pausedTitle = activeTask?.gallery.bestTitle
-        // 取消当前活跃任务
-        if let spider = activeTask?.spider {
-            Task { await spider.cancelAll() }
-        }
+        let spider = activeTask?.spider
+        let execTask = activeExecutionTask
         activeTask = nil
-
-        if let pausedGID {
-            await listener?.onDownloadPause(gid: pausedGID, title: pausedTitle ?? "")
-        }
+        activeExecutionTask = nil
+        isRunning = false
 
         // 暂停队列中所有等待/下载中的任务
         for i in downloadQueue.indices {
@@ -231,7 +225,17 @@ public actor DownloadManager {
                 try? EhDatabase.shared.updateDownloadState(gid: downloadQueue[i].gallery.gid, state: Self.stateNone)
             }
         }
-        print("[DownloadManager] ⚠️ 所有下载已暂停（磁盘空间不足）")
+
+        // 真正取消当前活跃批量任务
+        execTask?.cancel()
+        if let spider {
+            await spider.cancelAll()
+        }
+
+        if let pausedGID {
+            await listener?.onDownloadPause(gid: pausedGID, title: pausedTitle ?? "")
+        }
+        print("[DownloadManager] ⚠️ 所有下载已暂停")
     }
 
     /// 恢复下载（仅影响已暂停或失败任务，避免误重置已完成或正在下载的任务）
@@ -256,10 +260,14 @@ public actor DownloadManager {
         let pages = task?.gallery.pages ?? 0
 
         if activeTask?.gallery.gid == gid {
-            if let spider = activeTask?.spider {
-                Task { await spider.cancelAll() }
-            }
+            let spider = activeTask?.spider
+            let execTask = activeExecutionTask
             activeTask = nil
+            activeExecutionTask = nil
+            execTask?.cancel()
+            if let spider {
+                await spider.cancelAll()
+            }
             await listener?.onDownloadPause(gid: gid, title: title ?? "")
         }
 
@@ -338,6 +346,9 @@ public actor DownloadManager {
     /// 暂停当前活跃下载 (用于后台任务过期时, 保留 stateWait 以便恢复)
     public func pauseActiveIfNeeded() {
         guard let task = activeTask else { return }
+        let execTask = activeExecutionTask
+        activeExecutionTask = nil
+        execTask?.cancel()
         if let spider = task.spider {
             Task { await spider.cancelAll() }
         }
@@ -395,7 +406,7 @@ public actor DownloadManager {
         activeTask = downloadQueue[nextIndex]
 
         let gid = downloadQueue[nextIndex].gallery.gid
-        Task { await executeDownload(gid: gid) }
+        activeExecutionTask = Task { await executeDownload(gid: gid) }
     }
 
     private func executeDownload(gid: Int64) async {
@@ -510,27 +521,37 @@ public actor DownloadManager {
 
     // MARK: - 文件管理
 
-    // MARK: - 路径统一 (Fix D-1, A-3: 全局唯一的目录命名算法)
+    // MARK: - 路径统一 (Fix D-1, A-3: 全局唯一真相源，委托给 SpiderDen)
 
-    /// 文件名清理 (移除非法字符) — 公开静态方法，保证所有组件使用同一逻辑
+    /// 文件名清理 (移除非法字符) — 委托给 SpiderDen 保持双模块完全一致
     public nonisolated static func sanitizeFilename(_ name: String) -> String {
-        let illegal = CharacterSet(charactersIn: "/\\:*?\"<>|")
-        let sanitized = name.components(separatedBy: illegal).joined(separator: "_")
-        let trimmed = sanitized.prefix(128)
-        return String(trimmed).trimmingCharacters(in: .whitespaces)
+        SpiderDen.sanitizeFilename(name)
     }
 
     /// 画廊目录名 — 唯一真相源 (所有路径引用必须通过此方法)
-    /// 格式: `{gid}-{sanitizeFilename(title).prefix(128)}`
     public nonisolated static func galleryDirectoryName(gid: Int64, title: String) -> String {
-        let sanitized = sanitizeFilename(title)
-        return "\(gid)-\(sanitized)"
+        SpiderDen.galleryDirectoryName(gid: gid, title: title)
     }
 
     /// 画廊下载目录 (对应 Android: gid-sanitized_title)
     public nonisolated func galleryDirectory(gid: Int64, title: String) -> URL {
-        let dirName = Self.galleryDirectoryName(gid: gid, title: title)
-        return downloadDirectory.appendingPathComponent(dirName)
+        SpiderDen.getGalleryDownloadDir(gid: gid, title: title, baseDirectory: downloadDirectory)
+    }
+
+    /// 验证指定目录是否属于 EhViewer 下载目录（必须包含可解析的 `.ehviewer` 元数据文件且 gid 匹配）
+    /// 防止自定义下载目录中的用户普通文件夹被误删。
+    public nonisolated static func verifiedDownloadGalleryGID(in directory: URL) -> Int64? {
+        let markerURL = directory.appendingPathComponent(".ehviewer")
+        guard FileManager.default.fileExists(atPath: markerURL.path),
+              let info = SpiderInfoFile.read(from: directory),
+              info.gid != 0 else {
+            return nil
+        }
+        let dirName = directory.lastPathComponent
+        guard dirName.hasPrefix("\(info.gid)-") || dirName == "\(info.gid)" else {
+            return nil
+        }
+        return info.gid
     }
 
     /// 图片文件名 (对应 Android: String.format("%08d%s", index+1, ext))
@@ -554,83 +575,6 @@ public actor DownloadManager {
         await ensureInitialQueueLoaded()
         guard let task = downloadQueue.first(where: { $0.gallery.gid == gid }) else { return nil }
         return galleryDirectory(gid: gid, title: task.gallery.bestTitle)
-    }
-}
-
-/// URL bookmark 解析与 security-scope 生命周期集中在一个加锁对象中。
-/// `downloadDirectory` 是 nonisolated 热路径，不能依赖 actor hop。
-private final class DownloadDirectoryResolver: @unchecked Sendable {
-    static let shared = DownloadDirectoryResolver()
-    static let bookmarkKey = "downloadDirectoryBookmark"
-
-    private let lock = NSLock()
-    private var cachedBookmark: Data?
-    private var cachedURL: URL?
-    private var holdsSecurityScope = false
-    private var hasResolved = false
-
-    func resolve() -> URL? {
-        let bookmark = UserDefaults.standard.data(forKey: Self.bookmarkKey)
-        lock.lock()
-        defer { lock.unlock() }
-
-        if hasResolved, bookmark == cachedBookmark {
-            return cachedURL
-        }
-        releaseCachedScope()
-        cachedBookmark = bookmark
-        hasResolved = true
-
-        guard let bookmark else {
-            // 兼容旧版 macOS 设置；下一次选择目录后会自动迁移到 bookmark。
-            if let path = UserDefaults.standard.string(forKey: "downloadPath"), !path.isEmpty {
-                let url = URL(fileURLWithPath: path, isDirectory: true)
-                cachedURL = url
-                return url
-            }
-            return nil
-        }
-
-        do {
-            var isStale = false
-            #if os(macOS)
-            let url = try URL(
-                resolvingBookmarkData: bookmark,
-                options: .withSecurityScope,
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
-            #else
-            let url = try URL(
-                resolvingBookmarkData: bookmark,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            )
-            #endif
-            holdsSecurityScope = url.startAccessingSecurityScopedResource()
-            cachedURL = url
-            return url
-        } catch {
-            cachedURL = nil
-            return nil
-        }
-    }
-
-    func invalidate() {
-        lock.lock()
-        releaseCachedScope()
-        cachedBookmark = nil
-        hasResolved = false
-        lock.unlock()
-    }
-
-    private func releaseCachedScope() {
-        if holdsSecurityScope, let cachedURL {
-            cachedURL.stopAccessingSecurityScopedResource()
-        }
-        holdsSecurityScope = false
-        cachedURL = nil
     }
 }
 

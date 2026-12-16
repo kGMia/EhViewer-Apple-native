@@ -32,6 +32,10 @@ public actor SpiderQueen {
     private var skipHathKeys: [Int: String] = [:] // 每页的 nl 换源 key
     private var inFlightDetailPages: [Int: Task<Void, Error>] = [:] // 合并并发 pToken 拉取
     private var activeTasks: [Int: Task<Void, Never>] = [:]
+    private var activeDownloadTask: Task<Void, Never>?
+    private var isDownloadCancelled = false
+    /// 测试注入钩子：替代网络页面下载，用于确定性验证批量取消行为
+    private let customPageLoader: (@Sendable (Int) async throws -> String)?
 
     /// 并发下载数 — 从 AppSettings 读取用户设置 (对齐 Android SpiderQueen.mWorkerPool 大小)
     private var maxConcurrent: Int {
@@ -78,11 +82,18 @@ public actor SpiderQueen {
 
     // MARK: - 生命周期
 
-    public init(galleryInfo: GalleryInfo, spiderInfo: SpiderInfo, mode: Mode = .read) {
+    public init(
+        galleryInfo: GalleryInfo,
+        spiderInfo: SpiderInfo,
+        mode: Mode = .read,
+        downloadDir: URL? = nil,
+        customPageLoader: (@Sendable (Int) async throws -> String)? = nil
+    ) {
         self.galleryInfo = galleryInfo
         self.spiderInfo = spiderInfo
         self.mode = mode
-        self.spiderDen = SpiderDen(galleryInfo: galleryInfo)
+        self.spiderDen = SpiderDen(galleryInfo: galleryInfo, downloadDir: downloadDir)
+        self.customPageLoader = customPageLoader
 
         let pageCount = galleryInfo.pages
         self.pageStates = Array(repeating: Self.stateNone, count: pageCount)
@@ -132,7 +143,26 @@ public actor SpiderQueen {
     /// 避免少数超时页在并发槽位内原地退避睡眠，阻塞后续页面的首次下载。
     public func startDownload() async {
         mode = .download
+        await spiderDen.setMode(.download)
+        isDownloadCancelled = false
 
+        activeDownloadTask?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runBatchDownload()
+        }
+        activeDownloadTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if activeDownloadTask == task {
+            activeDownloadTask = nil
+        }
+    }
+
+    private func runBatchDownload() async {
         var pendingPages = pageStates.indices.filter { pageStates[$0] != Self.stateFinish }
         guard !pendingPages.isEmpty else { return }
 
@@ -140,7 +170,7 @@ public actor SpiderQueen {
         var lastErrors: [Int: Error] = [:]
 
         for attempt in 0..<maxRetries {
-            guard !pendingPages.isEmpty, !Task.isCancelled else { break }
+            guard !pendingPages.isEmpty, !isDownloadCancelled, !Task.isCancelled else { break }
 
             if attempt > 0 {
                 showKey = nil
@@ -148,7 +178,7 @@ public actor SpiderQueen {
                 let jitterMs = UInt64.random(in: 0...250)
                 let delay = (UInt64(userDelay) * UInt64(pow(2.0, Double(min(attempt - 1, 3)))) + jitterMs) * 1_000_000
                 try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled else { break }
+                guard !isDownloadCancelled, !Task.isCancelled else { break }
             }
 
             let passPages = pendingPages
@@ -163,8 +193,10 @@ public actor SpiderQueen {
 
                 func consume(_ outcome: PageAttemptOutcome) {
                     switch outcome {
-                    case .finished, .cancelled:
+                    case .finished:
                         break
+                    case .cancelled:
+                        stopDownload = true
                     case .stopAll:
                         stopDownload = true
                     case .failed(let pageIndex, let error):
@@ -173,7 +205,7 @@ public actor SpiderQueen {
                     }
                 }
 
-                while cursor < passPages.count && !stopDownload && !Task.isCancelled {
+                while cursor < passPages.count && !stopDownload && !isDownloadCancelled && !Task.isCancelled {
                     if inFlight < concurrency {
                         let pageIndex = passPages[cursor]
                         pageStates[pageIndex] = Self.stateLoading
@@ -186,9 +218,15 @@ public actor SpiderQueen {
                     } else if let outcome = await group.next() {
                         inFlight -= 1
                         consume(outcome)
+                        if stopDownload || isDownloadCancelled || Task.isCancelled {
+                            group.cancelAll()
+                        }
                     }
                 }
 
+                if stopDownload || isDownloadCancelled || Task.isCancelled {
+                    group.cancelAll()
+                }
                 while let outcome = await group.next() {
                     consume(outcome)
                 }
@@ -196,17 +234,24 @@ public actor SpiderQueen {
                 return PassSummary(
                     failedPages: failedInPass,
                     errors: passErrors,
-                    stopDownload: stopDownload
+                    stopDownload: stopDownload || isDownloadCancelled || Task.isCancelled
                 )
             }
 
             for (pageIndex, error) in summary.errors {
                 lastErrors[pageIndex] = error
             }
-            if summary.stopDownload {
+            if summary.stopDownload || isDownloadCancelled || Task.isCancelled {
                 break
             }
             pendingPages = summary.failedPages
+        }
+
+        if isDownloadCancelled || Task.isCancelled {
+            for pageIndex in pageStates.indices where pageStates[pageIndex] == Self.stateLoading {
+                pageStates[pageIndex] = Self.stateNone
+            }
+            return
         }
 
         for pageIndex in pendingPages where pageStates[pageIndex] != Self.stateFinish {
@@ -244,12 +289,19 @@ public actor SpiderQueen {
         return await spiderDen.read(index: index)
     }
 
-    /// 取消所有任务
+    /// 取消所有任务（包含阅读单页任务、批量下载任务以及并发详情分页拉取任务）
     public func cancelAll() {
+        isDownloadCancelled = true
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
         for (_, task) in activeTasks {
             task.cancel()
         }
         activeTasks.removeAll()
+        for (_, task) in inFlightDetailPages {
+            task.cancel()
+        }
+        inFlightDetailPages.removeAll()
     }
 
     /// 设置回调代理
@@ -279,7 +331,18 @@ public actor SpiderQueen {
     /// 执行单次页面加载尝试（不原地退避等待），便于批量下载调度在首轮优先完成所有可达页面。
     private func loadPageOnce(index: Int, preferReloadKey: Bool = false) async -> PageAttemptOutcome {
         do {
+            if isDownloadCancelled { throw CancellationError() }
             try Task.checkCancellation()
+            if let customPageLoader {
+                let loadedURL = try await customPageLoader(index)
+                if isDownloadCancelled { throw CancellationError() }
+                try Task.checkCancellation()
+                imageUrls[index] = loadedURL
+                pageStates[index] = Self.stateFinish
+                await delegate?.onPageLoaded(index: index, imageUrl: loadedURL)
+                activeTasks.removeValue(forKey: index)
+                return .finished
+            }
             // 0. 检查是否已在缓存/下载目录中 (快速路径：续传不重复下载)
             if await spiderDen.contain(index: index) {
                 pageStates[index] = Self.stateFinish

@@ -24,23 +24,29 @@ extension Notification.Name {
 
 // MARK: - Sync Snapshot Models
 
-private nonisolated struct ICloudReadingProgressEntry: Codable, Sendable, Equatable {
+nonisolated struct ICloudReadingProgressEntry: Codable, Sendable, Equatable {
     let page: Int
     let updatedAt: TimeInterval
 }
 
-private nonisolated enum ICloudSyncError: LocalizedError {
+nonisolated enum ICloudSyncError: LocalizedError {
     case downloadingRemoteSnapshot
+    case corruptedRemoteSnapshot(String)
+    case unsupportedSchemaVersion(Int)
 
     var errorDescription: String? {
         switch self {
         case .downloadingRemoteSnapshot:
             return AppLocalization.localized("iCloud 云盘正在下载远端同步快照，请稍候重试")
+        case .corruptedRemoteSnapshot(let detail):
+            return AppLocalization.format("云端同步快照解析失败，已中止覆盖写入以保护云端数据：%@", detail)
+        case .unsupportedSchemaVersion(let version):
+            return AppLocalization.format("云端同步快照版本（v%lld）高于当前客户端，请更新应用后再同步", version)
         }
     }
 }
 
-private nonisolated final class SyncFilePresenter: NSObject, NSFilePresenter, @unchecked Sendable {
+nonisolated final class SyncFilePresenter: NSObject, NSFilePresenter, @unchecked Sendable {
     let presentedItemURL: URL?
     let presentedItemOperationQueue: OperationQueue
     private let onRemoteChange: @Sendable () -> Void
@@ -68,7 +74,7 @@ private nonisolated final class SyncFilePresenter: NSObject, NSFilePresenter, @u
     }
 }
 
-private nonisolated struct ICloudSyncSnapshot: Codable, Sendable {
+nonisolated struct ICloudSyncSnapshot: Codable, Sendable {
     static let currentSchemaVersion = 2
 
     var schemaVersion: Int = Self.currentSchemaVersion
@@ -141,7 +147,7 @@ private nonisolated struct ICloudSyncSnapshot: Codable, Sendable {
     }
 }
 
-private nonisolated struct ICloudSyncMergeInput: Sendable {
+nonisolated struct ICloudSyncMergeInput: Sendable {
     let includeSettings: Bool
     let includeHistory: Bool
     let includeFavorites: Bool
@@ -155,7 +161,7 @@ private nonisolated struct ICloudSyncMergeInput: Sendable {
     let localReadingProgress: [String: ICloudReadingProgressEntry]
 }
 
-private nonisolated struct ICloudSyncOutcome: Sendable {
+nonisolated struct ICloudSyncOutcome: Sendable {
     let appliedRemoteSettingsData: Data?
     let appliedRemoteSettingsUpdatedAt: TimeInterval?
     let mergedBlockedTags: [String]?
@@ -663,6 +669,13 @@ final class ICloudSyncManager {
         hasher.combine(defaults.stringArray(forKey: "blocked_gallery_tags") ?? [])
         hasher.combine(defaults.object(forKey: "eh_last_reading_gid") as? Int64 ?? 0)
         hasher.combine(defaults.double(forKey: "eh_last_reading_time"))
+        let progressTimestamps = defaults.dictionaryRepresentation()
+            .filter { $0.key.hasPrefix("reading_progress_ts_") }
+            .sorted { $0.key < $1.key }
+        for (key, value) in progressTimestamps {
+            hasher.combine(key)
+            hasher.combine(String(describing: value))
+        }
         return hasher.finalize()
     }
 
@@ -725,9 +738,36 @@ final class ICloudSyncManager {
         filePresenter: SyncFilePresenter?
     ) async throws -> ICloudSyncOutcome {
         let resolved = try resolveSyncDirectory(bookmarkData: bookmarkData)
-        let directoryURL = resolved.url
         defer { resolved.stopScope() }
+        return try await syncSnapshotAtDirectory(
+            resolved.url,
+            database: EhDatabase.shared,
+            input: input,
+            filePresenter: filePresenter,
+            refreshedBookmarkData: resolved.refreshedBookmarkData
+        )
+    }
 
+    nonisolated static func isTombstoneKeyEnabled(_ key: String, input: ICloudSyncMergeInput) -> Bool {
+        if key == EhDatabase.historyClearedTombstoneKey || key.hasPrefix("hist:") {
+            return input.includeHistory
+        }
+        if key.hasPrefix("fav:") || key.hasPrefix("wl:") {
+            return input.includeFavorites
+        }
+        if key.hasPrefix("qs:") || key.hasPrefix("bm:") || key.hasPrefix("flt:") {
+            return input.includeQuickSearches
+        }
+        return true
+    }
+
+    nonisolated static func syncSnapshotAtDirectory(
+        _ directoryURL: URL,
+        database db: EhDatabase = .shared,
+        input: ICloudSyncMergeInput,
+        filePresenter: SyncFilePresenter? = nil,
+        refreshedBookmarkData: Data? = nil
+    ) async throws -> ICloudSyncOutcome {
         let fm = FileManager.default
         if !fm.fileExists(atPath: directoryURL.path) {
             try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
@@ -810,7 +850,11 @@ final class ICloudSyncManager {
         }
         if let readCoordError { throw readCoordError }
         if let decodeError {
-            debugLog("[ICloudSync] Failed to decode remote snapshot, rebuilding: \(decodeError)")
+            debugLog("[ICloudSync] Aborting sync because remote snapshot failed to decode: \(decodeError)")
+            throw ICloudSyncError.corruptedRemoteSnapshot(decodeError.localizedDescription)
+        }
+        if let remoteSnapshot, remoteSnapshot.schemaVersion > ICloudSyncSnapshot.currentSchemaVersion {
+            throw ICloudSyncError.unsupportedSchemaVersion(remoteSnapshot.schemaVersion)
         }
 
         let remote = remoteSnapshot ?? ICloudSyncSnapshot()
@@ -884,8 +928,10 @@ final class ICloudSyncManager {
             }
         }
 
-        let db = EhDatabase.shared
-        let mergedTombstones = try db.mergeSyncTombstones(remote.tombstones)
+        var mergedTombstones = try db.mergeSyncTombstones(
+            remote.tombstones,
+            isKeyEnabled: { Self.isTombstoneKeyEnabled($0, input: input) }
+        )
         let localHistory = try db.getAllHistory(limit: max(input.historyLimit, 2000))
         let localFavorites = try db.getAllLocalFavorites()
         let localWatchLater = try db.getAllWatchLater()
@@ -899,6 +945,14 @@ final class ICloudSyncManager {
         var bookmarkGIDsToDeleteLocally: [Int64] = []
         var quickSearchIDsToDeleteLocally: [Int64] = []
         var filterIDsToDeleteLocally: [Int64] = []
+        var obsoleteTombstoneKeys: Set<String> = []
+
+        var historyToApply: [HistoryRecord] = []
+        var favoritesToApply: [LocalFavoriteRecord] = []
+        var watchLaterToApply: [WatchLaterRecord] = []
+        var quickSearchesToApply: [QuickSearchRecord] = []
+        var bookmarksToApply: [BookmarkRecord] = []
+        var filtersToApply: [FilterRecord] = []
 
         var appliedRemoteHistory = false
         var appliedRemoteFavorites = false
@@ -923,14 +977,15 @@ final class ICloudSyncManager {
                 date: \.date,
                 isDeleted: isHistoryDeleted
             )
-            historyGIDsToDeleteLocally = toDelete
-            if !toDelete.isEmpty { appliedRemoteHistory = true }
-            for record in toApply {
-                try db.insertHistory(record)
-                appliedRemoteHistory = true
-            }
-            if appliedRemoteHistory {
-                try db.trimHistory(maxCount: input.historyLimit)
+            let applyGIDs = Set(toApply.map(\.gid))
+            historyGIDsToDeleteLocally = toDelete.filter { !applyGIDs.contains($0) }
+            historyToApply = toApply
+            if !historyGIDsToDeleteLocally.isEmpty || !toApply.isEmpty { appliedRemoteHistory = true }
+            for record in merged {
+                let key = EhDatabase.historyTombstoneKey(gid: record.gid)
+                if let deletedAt = mergedTombstones[key], record.date.timeIntervalSince1970 > deletedAt {
+                    obsoleteTombstoneKeys.insert(key)
+                }
             }
             mergedHistory = Array(merged.sorted { $0.date > $1.date }.prefix(input.historyLimit))
         } else {
@@ -953,11 +1008,15 @@ final class ICloudSyncManager {
                 date: \.date,
                 isDeleted: isFavDeleted
             )
-            localFavoriteGIDsToDeleteLocally = favToDelete
-            if !favToDelete.isEmpty { appliedRemoteFavorites = true }
-            for record in favToApply {
-                try db.insertLocalFavorite(record)
-                appliedRemoteFavorites = true
+            let favApplyGIDs = Set(favToApply.map(\.gid))
+            localFavoriteGIDsToDeleteLocally = favToDelete.filter { !favApplyGIDs.contains($0) }
+            favoritesToApply = favToApply
+            if !localFavoriteGIDsToDeleteLocally.isEmpty || !favToApply.isEmpty { appliedRemoteFavorites = true }
+            for record in favMerged {
+                let key = EhDatabase.localFavoriteTombstoneKey(gid: record.gid)
+                if let deletedAt = mergedTombstones[key], record.date.timeIntervalSince1970 > deletedAt {
+                    obsoleteTombstoneKeys.insert(key)
+                }
             }
             mergedFavorites = favMerged.sorted { $0.date > $1.date }
 
@@ -974,11 +1033,15 @@ final class ICloudSyncManager {
                 date: \.date,
                 isDeleted: isWLDeleted
             )
-            watchLaterGIDsToDeleteLocally = wlToDelete
-            if !wlToDelete.isEmpty { appliedRemoteWatchLater = true }
-            for record in wlToApply {
-                try db.saveToWatchLater(record)
-                appliedRemoteWatchLater = true
+            let wlApplyGIDs = Set(wlToApply.map(\.gid))
+            watchLaterGIDsToDeleteLocally = wlToDelete.filter { !wlApplyGIDs.contains($0) }
+            watchLaterToApply = wlToApply
+            if !watchLaterGIDsToDeleteLocally.isEmpty || !wlToApply.isEmpty { appliedRemoteWatchLater = true }
+            for record in wlMerged {
+                let key = EhDatabase.watchLaterTombstoneKey(gid: record.gid)
+                if let deletedAt = mergedTombstones[key], record.date.timeIntervalSince1970 > deletedAt {
+                    obsoleteTombstoneKeys.insert(key)
+                }
             }
             mergedWatchLater = wlMerged.sorted { $0.date > $1.date }
         } else {
@@ -1010,8 +1073,14 @@ final class ICloudSyncManager {
                 if localQSKeys.insert(EhDatabase.quickSearchTombstoneKey(remoteQS)).inserted {
                     var copy = remoteQS
                     copy.id = nil
-                    try db.insertQuickSearch(copy)
+                    quickSearchesToApply.append(copy)
                     combinedQS.append(copy)
+                }
+            }
+            for record in combinedQS {
+                let key = EhDatabase.quickSearchTombstoneKey(record)
+                if let deletedAt = mergedTombstones[key], record.date.timeIntervalSince1970 > deletedAt {
+                    obsoleteTombstoneKeys.insert(key)
                 }
             }
             mergedQuickSearches = combinedQS
@@ -1029,9 +1098,14 @@ final class ICloudSyncManager {
                 date: \.date,
                 isDeleted: isBMDeleted
             )
-            bookmarkGIDsToDeleteLocally = bmToDelete
-            for record in bmToApply {
-                try db.insertBookmark(record)
+            let bmApplyGIDs = Set(bmToApply.map(\.gid))
+            bookmarkGIDsToDeleteLocally = bmToDelete.filter { !bmApplyGIDs.contains($0) }
+            bookmarksToApply = bmToApply
+            for record in bmMerged {
+                let key = EhDatabase.bookmarkTombstoneKey(gid: record.gid)
+                if let deletedAt = mergedTombstones[key], record.date.timeIntervalSince1970 > deletedAt {
+                    obsoleteTombstoneKeys.insert(key)
+                }
             }
             mergedBookmarks = bmMerged.sorted { $0.date > $1.date }
 
@@ -1055,8 +1129,14 @@ final class ICloudSyncManager {
                 if localFilterKeys.insert(EhDatabase.filterTombstoneKey(remoteFilter)).inserted {
                     var copy = remoteFilter
                     copy.id = nil
-                    try db.insertFilter(copy)
+                    filtersToApply.append(copy)
                     combinedFilters.append(copy)
+                }
+            }
+            for record in combinedFilters {
+                let key = EhDatabase.filterTombstoneKey(record)
+                if let deletedAt = mergedTombstones[key], record.date.timeIntervalSince1970 > deletedAt {
+                    obsoleteTombstoneKeys.insert(key)
                 }
             }
             mergedFilters = combinedFilters
@@ -1066,6 +1146,7 @@ final class ICloudSyncManager {
             mergedFilters = remote.filters
         }
 
+        // 先按墓碑清理本地过期记录，再写入新到达/重新添加的远端记录，避免先写后删导致本地记录丢失
         try db.purgeRecordsMatchingSyncTombstones(
             historyGIDs: historyGIDsToDeleteLocally,
             localFavoriteGIDs: localFavoriteGIDsToDeleteLocally,
@@ -1074,6 +1155,35 @@ final class ICloudSyncManager {
             quickSearchIDs: quickSearchIDsToDeleteLocally,
             filterIDs: filterIDsToDeleteLocally
         )
+
+        for record in historyToApply {
+            try db.insertHistory(record)
+        }
+        if appliedRemoteHistory {
+            try db.trimHistory(maxCount: input.historyLimit)
+        }
+        for record in favoritesToApply {
+            try db.insertLocalFavorite(record)
+        }
+        for record in watchLaterToApply {
+            try db.saveToWatchLater(record)
+        }
+        for record in quickSearchesToApply {
+            try db.insertQuickSearch(record)
+        }
+        for record in bookmarksToApply {
+            try db.insertBookmark(record)
+        }
+        for record in filtersToApply {
+            try db.insertFilter(record)
+        }
+
+        if !obsoleteTombstoneKeys.isEmpty {
+            for key in obsoleteTombstoneKeys {
+                mergedTombstones.removeValue(forKey: key)
+            }
+            try db.deleteSyncTombstones(Array(obsoleteTombstoneKeys))
+        }
 
         let updatedSnapshot = ICloudSyncSnapshot(
             schemaVersion: ICloudSyncSnapshot.currentSchemaVersion,
@@ -1125,7 +1235,7 @@ final class ICloudSyncManager {
             mergedTagTombstones: input.includeSettings ? mergedTagTombstones : nil,
             mergedTagAddedAt: input.includeSettings ? mergedTagAddedAt : nil,
             remoteReadingProgressToApply: remoteProgressToApply,
-            refreshedBookmarkData: resolved.refreshedBookmarkData,
+            refreshedBookmarkData: refreshedBookmarkData,
             historyCount: mergedHistory.count,
             localFavoriteCount: mergedFavorites.count,
             watchLaterCount: mergedWatchLater.count,

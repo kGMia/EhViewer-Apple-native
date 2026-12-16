@@ -351,17 +351,24 @@ class SettingsViewModel {
     }
 
     func logout() {
-        // 清除所有 EH 相关 Cookie
+        // 同步清除钥匙串凭据、HTTPCookieStorage、WebKit Cookie 及账号关联的云收藏索引
+        EhCredentialStore.clear()
         let storage = HTTPCookieStorage.shared
         for domain in ["e-hentai.org", "exhentai.org", ".e-hentai.org", ".exhentai.org"] {
             if let cookies = storage.cookies(for: URL(string: "https://\(domain)")!) {
                 for cookie in cookies { storage.deleteCookie(cookie) }
             }
         }
+        Task { await EhCookieManager.shared.signOut() }
+        FavoriteMetadataIndexService.shared.invalidateForAccountChange()
+        GalleryCache.shared.clearAll()
+
         isLoggedIn = false
         hasExAccess = false
         displayName = nil
         userId = nil
+        gallerySite = EhSite.eHentai.rawValue
+        AppSettings.shared.gallerySite = .eHentai
         AppSettings.shared.isLogin = false
         AppSettings.shared.displayName = nil
         AppSettings.shared.userId = nil
@@ -462,6 +469,7 @@ class SettingsViewModel {
     var showCleanConfirm = false
     var cleanOrphanCount = 0
     var cleanOrphanSize: String = ""
+    @ObservationIgnored private var pendingOrphanDirs: [URL] = []
 
     /// 恢复下载项目 (对齐 Android: RestoreDownloadPreference)
     /// 扫描下载目录中的 .ehviewer 文件，将不在数据库中的画廊重新加入下载记录
@@ -469,215 +477,191 @@ class SettingsViewModel {
         guard !isRestoring else { return }
         isRestoring = true
         restoreResultMessage = nil
+        let downloadDir = DownloadManager.shared.downloadDirectory
 
         Task {
-            let downloadDir = DownloadManager.shared.downloadDirectory
-            var restoredCount = 0
-            var errorCount = 0
-
-            let fm = FileManager.default
-            guard let contents = try? fm.contentsOfDirectory(
-                at: downloadDir, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                await MainActor.run {
-                    self.restoreResultMessage = AppLocalization.localized("无法读取下载目录")
-                    self.isRestoring = false
+            let outcome: Result<(restored: Int, errors: Int), Error> = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                guard let contents = try? fm.contentsOfDirectory(
+                    at: downloadDir, includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    return .failure(NSError(domain: "SettingsViewModel", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: AppLocalization.localized("无法读取下载目录")
+                    ]))
                 }
-                return
-            }
 
-            // 获取数据库中已有的 gid 集合
-            let existingGids: Set<Int64>
-            do {
-                let records = try EhDatabase.shared.getAllDownloads()
-                existingGids = Set(records.map { $0.gid })
-            } catch {
-                await MainActor.run {
-                    self.restoreResultMessage = AppLocalization.format("数据库读取失败: %@", error.localizedDescription)
-                    self.isRestoring = false
-                }
-                return
-            }
-
-            for dir in contents where dir.hasDirectoryPath {
-                let ehviewerFile = dir.appendingPathComponent(".ehviewer")
-                guard fm.fileExists(atPath: ehviewerFile.path) else { continue }
-
-                // 读取 SpiderInfo 以获取 gid/token/pages
-                guard let spiderInfo = SpiderInfoFile.read(from: dir) else { continue }
-                guard spiderInfo.gid > 0, !spiderInfo.token.isEmpty else { continue }
-
-                // 跳过已在数据库中的
-                if existingGids.contains(spiderInfo.gid) { continue }
-
-                // 从目录名提取标题: 格式为 "gid-title"
-                let dirName = dir.lastPathComponent
-                let prefix = "\(spiderInfo.gid)-"
-                let title = dirName.hasPrefix(prefix) ? String(dirName.dropFirst(prefix.count)) : dirName
-
-                // 统计已下载页数
-                let imageFiles = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))
-                    .map { $0.filter { url in
-                        let ext = url.pathExtension.lowercased()
-                        return ["jpg", "jpeg", "png", "gif", "webp"].contains(ext)
-                    }.count } ?? 0
-
-                let record = DownloadRecord(
-                    gid: spiderInfo.gid,
-                    token: spiderInfo.token,
-                    title: title,
-                    pages: spiderInfo.pages,
-                    state: imageFiles >= spiderInfo.pages ? DownloadManager.stateFinish : DownloadManager.stateNone,
-                    date: Date()
-                )
-
+                let existingGids: Set<Int64>
                 do {
-                    try EhDatabase.shared.insertDownload(record)
-                    restoredCount += 1
+                    let records = try EhDatabase.shared.getAllDownloads()
+                    existingGids = Set(records.map { $0.gid })
                 } catch {
-                    errorCount += 1
+                    return .failure(NSError(domain: "SettingsViewModel", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: AppLocalization.format("数据库读取失败: %@", error.localizedDescription)
+                    ]))
                 }
-            }
 
-            await MainActor.run {
-                if restoredCount > 0 {
-                    let restored = AppLocalization.format("成功恢复 %lld 个下载项目", restoredCount)
-                    self.restoreResultMessage = errorCount > 0
-                        ? restored + AppLocalization.format(" (%lld 个失败)", errorCount)
+                var restoredCount = 0
+                var errorCount = 0
+
+                for dir in contents where dir.hasDirectoryPath {
+                    guard let spiderInfo = SpiderInfoFile.read(from: dir) else { continue }
+                    guard spiderInfo.gid > 0, !spiderInfo.token.isEmpty else { continue }
+                    if existingGids.contains(spiderInfo.gid) { continue }
+
+                    let dirName = dir.lastPathComponent
+                    let prefix = "\(spiderInfo.gid)-"
+                    let title = dirName.hasPrefix(prefix) ? String(dirName.dropFirst(prefix.count)) : dirName
+
+                    let imageFiles = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))
+                        .map { $0.filter { url in
+                            let ext = url.pathExtension.lowercased()
+                            return ["jpg", "jpeg", "png", "gif", "webp"].contains(ext)
+                        }.count } ?? 0
+
+                    let record = DownloadRecord(
+                        gid: spiderInfo.gid,
+                        token: spiderInfo.token,
+                        title: title,
+                        pages: spiderInfo.pages,
+                        state: imageFiles >= spiderInfo.pages ? DownloadManager.stateFinish : DownloadManager.stateNone,
+                        date: Date()
+                    )
+
+                    do {
+                        try EhDatabase.shared.insertDownload(record)
+                        restoredCount += 1
+                    } catch {
+                        errorCount += 1
+                    }
+                }
+
+                return .success((restored: restoredCount, errors: errorCount))
+            }.value
+
+            switch outcome {
+            case .failure(let error):
+                self.restoreResultMessage = error.localizedDescription
+            case .success(let counts):
+                if counts.restored > 0 {
+                    await DownloadManager.shared.reloadQueueFromDatabase()
+                    let restored = AppLocalization.format("成功恢复 %lld 个下载项目", counts.restored)
+                    self.restoreResultMessage = counts.errors > 0
+                        ? restored + AppLocalization.format(" (%lld 个失败)", counts.errors)
                         : restored
                 } else {
                     self.restoreResultMessage = AppLocalization.localized("没有需要恢复的下载项目")
                 }
-                self.isRestoring = false
             }
+            self.isRestoring = false
         }
     }
 
     /// 清除冗余数据 (对齐 Android: CleanRedundancyPreference)
-    /// 扫描下载目录，找出不在数据库记录中的孤立文件夹，提示用户确认删除
+    /// 仅识别包含合法 `.ehviewer` 元数据且 gid 与目录名前缀一致的孤立下载目录，避免误删自定义目录中的用户文件夹。
     func cleanRedundancy() {
         guard !isCleaning else { return }
         isCleaning = true
         cleanResultMessage = nil
+        pendingOrphanDirs = []
+        let downloadDir = DownloadManager.shared.downloadDirectory
 
         Task {
-            let downloadDir = DownloadManager.shared.downloadDirectory
-            let fm = FileManager.default
-
-            guard let contents = try? fm.contentsOfDirectory(
-                at: downloadDir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("无法读取下载目录")
-                    self.isCleaning = false
+            let outcome: Result<(dirs: [URL], totalSize: Int64), String> = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                guard let contents = try? fm.contentsOfDirectory(
+                    at: downloadDir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey],
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    return .failure(AppLocalization.localized("无法读取下载目录"))
                 }
-                return
-            }
 
-            // 获取数据库中所有 gid
-            let dbGids: Set<Int64>
-            do {
-                let records = try EhDatabase.shared.getAllDownloads()
-                dbGids = Set(records.map { $0.gid })
-            } catch {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("数据库读取失败")
-                    self.isCleaning = false
+                let dbGids: Set<Int64>
+                do {
+                    let records = try EhDatabase.shared.getAllDownloads()
+                    dbGids = Set(records.map { $0.gid })
+                } catch {
+                    return .failure(AppLocalization.localized("数据库读取失败"))
                 }
-                return
-            }
 
-            // 找出孤立目录 (目录名以 gid- 开头，但 gid 不在数据库中)
-            var orphanDirs: [URL] = []
-            var totalSize: Int64 = 0
-            for dir in contents where dir.hasDirectoryPath {
-                let dirName = dir.lastPathComponent
-                // 尝试提取 gid (格式: "gid-title")
-                if let dashRange = dirName.firstIndex(of: "-"),
-                   let gid = Int64(dirName[dirName.startIndex..<dashRange]) {
-                    if !dbGids.contains(gid) {
-                        orphanDirs.append(dir)
-                        // 计算目录大小
-                        if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) {
-                            let fileURLs = enumerator.allObjects.compactMap { $0 as? URL }
-                            for fileURL in fileURLs {
-                                let size = (try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
-                                totalSize += Int64(size)
-                            }
+                var orphanDirs: [URL] = []
+                var totalSize: Int64 = 0
+                for dir in contents where dir.hasDirectoryPath {
+                    guard let gid = DownloadManager.verifiedDownloadGalleryGID(in: dir), !dbGids.contains(gid) else {
+                        continue
+                    }
+                    orphanDirs.append(dir)
+                    if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) {
+                        let fileURLs = enumerator.allObjects.compactMap { $0 as? URL }
+                        for fileURL in fileURLs {
+                            let size = (try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
+                            totalSize += Int64(size)
                         }
                     }
                 }
-            }
+                return .success((dirs: orphanDirs, totalSize: totalSize))
+            }.value
 
-            let formatter = ByteCountFormatter()
-            formatter.allowedUnits = [.useMB, .useGB]
-            formatter.countStyle = .file
-            let sizeStr = formatter.string(fromByteCount: totalSize)
-
-            await MainActor.run {
-                if orphanDirs.isEmpty {
+            switch outcome {
+            case .failure(let message):
+                self.cleanResultMessage = message
+                self.isCleaning = false
+            case .success(let scan):
+                if scan.dirs.isEmpty {
                     self.cleanResultMessage = AppLocalization.localized("没有冗余数据")
                     self.isCleaning = false
                 } else {
-                    self.cleanOrphanCount = orphanDirs.count
-                    self.cleanOrphanSize = sizeStr
+                    let formatter = ByteCountFormatter()
+                    formatter.allowedUnits = [.useMB, .useGB]
+                    formatter.countStyle = .file
+                    self.pendingOrphanDirs = scan.dirs
+                    self.cleanOrphanCount = scan.dirs.count
+                    self.cleanOrphanSize = formatter.string(fromByteCount: scan.totalSize)
                     self.showCleanConfirm = true
-                    // isCleaning 保持 true 直到用户确认或取消
                 }
             }
         }
     }
 
-    /// 确认清除冗余数据 — 实际删除孤立目录
+    /// 确认清除冗余数据 — 仅删除经 `.ehviewer` 校验确认的孤立目录
     func confirmCleanRedundancy() {
+        let dirsToDelete = pendingOrphanDirs
+        pendingOrphanDirs = []
+
         Task {
-            let downloadDir = DownloadManager.shared.downloadDirectory
-            let fm = FileManager.default
-
-            guard let contents = try? fm.contentsOfDirectory(
-                at: downloadDir, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("清除失败")
-                    self.isCleaning = false
+            let deletedCount: Int? = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                let dbGids: Set<Int64>
+                do {
+                    let records = try EhDatabase.shared.getAllDownloads()
+                    dbGids = Set(records.map { $0.gid })
+                } catch {
+                    return nil
                 }
-                return
-            }
 
-            let dbGids: Set<Int64>
-            do {
-                let records = try EhDatabase.shared.getAllDownloads()
-                dbGids = Set(records.map { $0.gid })
-            } catch {
-                await MainActor.run {
-                    self.cleanResultMessage = AppLocalization.localized("清除失败")
-                    self.isCleaning = false
+                var deleted = 0
+                for dir in dirsToDelete {
+                    guard let gid = DownloadManager.verifiedDownloadGalleryGID(in: dir), !dbGids.contains(gid) else {
+                        continue
+                    }
+                    if (try? fm.removeItem(at: dir)) != nil {
+                        deleted += 1
+                    }
                 }
-                return
-            }
+                return deleted
+            }.value
 
-            var deletedCount = 0
-            for dir in contents where dir.hasDirectoryPath {
-                let dirName = dir.lastPathComponent
-                if let dashRange = dirName.firstIndex(of: "-"),
-                   let gid = Int64(dirName[dirName.startIndex..<dashRange]),
-                   !dbGids.contains(gid) {
-                    try? fm.removeItem(at: dir)
-                    deletedCount += 1
-                }
-            }
-
-            await MainActor.run {
+            if let deletedCount {
                 self.cleanResultMessage = AppLocalization.format("已清除 %lld 个冗余目录", deletedCount)
-                self.isCleaning = false
+            } else {
+                self.cleanResultMessage = AppLocalization.localized("清除失败")
             }
+            self.isCleaning = false
         }
     }
 
     func cancelClean() {
+        pendingOrphanDirs = []
         isCleaning = false
         cleanResultMessage = nil
     }
