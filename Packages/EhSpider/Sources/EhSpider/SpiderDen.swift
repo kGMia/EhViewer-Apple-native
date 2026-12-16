@@ -176,17 +176,38 @@ public actor SpiderDen {
     public static func getGalleryDownloadDir(gid: Int64, title: String, baseDirectory: URL? = nil) -> URL {
         let baseDir = baseDirectory ?? getDownloadLocation()
         let canonical = baseDir.appendingPathComponent(galleryDirectoryName(gid: gid, title: title))
-        if FileManager.default.fileExists(atPath: canonical.path) {
-            return canonical
-        }
         let legacyName = sanitizeFilename("\(gid)-\(title)")
-        if legacyName != canonical.lastPathComponent {
-            let legacyURL = baseDir.appendingPathComponent(legacyName)
-            if FileManager.default.fileExists(atPath: legacyURL.path) {
+        let legacyURL = legacyName != canonical.lastPathComponent
+            ? baseDir.appendingPathComponent(legacyName)
+            : nil
+
+        if FileManager.default.fileExists(atPath: canonical.path) {
+            if let legacyURL,
+               FileManager.default.fileExists(atPath: legacyURL.path),
+               !directoryContainsImageFiles(canonical),
+               directoryContainsImageFiles(legacyURL) {
                 return legacyURL
             }
+            return canonical
+        }
+        if let legacyURL, FileManager.default.fileExists(atPath: legacyURL.path) {
+            return legacyURL
         }
         return canonical
+    }
+
+    private static func directoryContainsImageFiles(_ dir: URL) -> Bool {
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        return contents.contains { url in
+            let ext = ".\(url.pathExtension.lowercased())"
+            return supportedExtensions.contains(ext)
+        }
     }
 
     /// 获取下载根目录（统一解析安全作用域书签与自定义路径）

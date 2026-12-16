@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import WebKit
 import EhSettings
 import EhAPI
 import EhCookie
@@ -510,6 +511,7 @@ final class AppState {
     func signOut() {
         EhCredentialStore.clear()
         Task { await EhCookieManager.shared.signOut() }
+        WebKitAuthCleaner.clearEhSiteData()
         FavoriteMetadataIndexService.shared.invalidateForAccountChange()
         AppSettings.shared.gallerySite = .eHentai
         AppSettings.shared.isLogin = false
@@ -517,6 +519,30 @@ final class AppState {
         AppSettings.shared.userId = nil
         AppSettings.shared.avatar = nil
         isSignedIn = false
+    }
+}
+
+@MainActor
+enum WebKitAuthCleaner {
+    static func clearEhSiteData() {
+        let store = WKWebsiteDataStore.default()
+        store.httpCookieStore.getAllCookies { cookies in
+            for cookie in cookies {
+                let domain = cookie.domain.lowercased()
+                if domain.contains("e-hentai.org") || domain.contains("exhentai.org") {
+                    store.httpCookieStore.delete(cookie)
+                }
+            }
+        }
+        let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+        store.fetchDataRecords(ofTypes: dataTypes) { records in
+            let matching = records.filter { record in
+                let name = record.displayName.lowercased()
+                return name.contains("e-hentai.org") || name.contains("exhentai.org")
+            }
+            guard !matching.isEmpty else { return }
+            store.removeData(ofTypes: dataTypes, for: matching) {}
+        }
     }
 }
 

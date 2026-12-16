@@ -98,12 +98,23 @@ public final class EhDatabase: Sendable {
             }
             return backupDir
         } catch {
-            // 回滚任何已移动的文件，保证原库状态完整
+            // 回滚任何已移动的文件，保证原库状态完整；若回滚失败则保留备份目录绝不删除
+            var allRolledBack = true
             for pair in movedPairs.reversed() {
-                try? fileManager.moveItem(at: pair.dest, to: pair.source)
+                do {
+                    try fileManager.moveItem(at: pair.dest, to: pair.source)
+                } catch {
+                    allRolledBack = false
+                    print("[EhDatabase] ⚠️ 回滚数据库文件失败，已保留在备份目录中以防数据丢失: \(pair.dest.lastPathComponent) - \(error)")
+                }
             }
-            try? fileManager.removeItem(at: backupDir)
-            print("[EhDatabase] ⚠️ 数据库隔离备份失败，已回滚并保留原文件: \(error)")
+            if allRolledBack {
+                let remaining = (try? fileManager.contentsOfDirectory(atPath: backupDir.path)) ?? []
+                if remaining.isEmpty {
+                    try? fileManager.removeItem(at: backupDir)
+                }
+            }
+            print("[EhDatabase] ⚠️ 数据库隔离备份失败，已尝试回滚并保留原文件: \(error)")
             return nil
         }
     }

@@ -26,8 +26,13 @@ public actor DownloadManager {
     private var downloadQueue: [DownloadTask] = []
     private var activeTask: DownloadTask?
     private var activeExecutionTask: Task<Void, Never>?
+    private var activeRunID: UUID?
+    private var isSuspendedForBackground = false
     private let maxConcurrent = 1  // 同一时间只下载一个画廊
     private var isRunning = false
+    private let database: EhDatabase
+    private let customBaseDirectory: URL?
+    private let spiderFactory: (@Sendable (GalleryInfo, SpiderInfo, URL) -> SpiderQueen)?
     /// 数据库加载只执行一次；所有会读写队列的公开入口先等待同一个任务，
     /// 避免冷启动时空队列覆盖恢复结果或新任务被迟到的加载覆盖。
     private var initialLoadTask: Task<[DownloadRecord], Never>?
@@ -38,7 +43,7 @@ public actor DownloadManager {
 
     /// 下载目录（统一委托给 SpiderDen 解析）
     public nonisolated var downloadDirectory: URL {
-        SpiderDen.getDownloadLocation()
+        customBaseDirectory ?? SpiderDen.getDownloadLocation()
     }
 
     /// 保存由系统目录选择器授予的持久访问权限。新目录只影响之后的下载；
@@ -52,9 +57,13 @@ public actor DownloadManager {
     }
 
     private init() {
+        self.database = EhDatabase.shared
+        self.customBaseDirectory = nil
+        self.spiderFactory = nil
+        let db = self.database
         initialLoadTask = Task.detached(priority: .userInitiated) {
             do {
-                return try EhDatabase.shared.getAllDownloads()
+                return try db.getAllDownloads()
             } catch {
                 print("Failed to load downloads from database: \(error)")
                 return []
@@ -71,7 +80,19 @@ public actor DownloadManager {
         resourceValues.isExcludedFromBackup = true
         try? dir.setResourceValues(resourceValues)
         #endif
+    }
 
+    /// 供测试注入隔离数据库、目录与 SpiderFactory 使用
+    public init(
+        database: EhDatabase,
+        downloadDirectory: URL,
+        spiderFactory: (@Sendable (GalleryInfo, SpiderInfo, URL) -> SpiderQueen)? = nil
+    ) {
+        self.database = database
+        self.customBaseDirectory = downloadDirectory
+        self.spiderFactory = spiderFactory
+        self.hasLoadedInitialQueue = true
+        try? FileManager.default.createDirectory(at: downloadDirectory, withIntermediateDirectories: true)
     }
 
     private func ensureInitialQueueLoaded() async {
@@ -95,7 +116,7 @@ public actor DownloadManager {
             )
         }
         for record in records where record.state == Self.stateDownload {
-            try? EhDatabase.shared.updateDownloadState(gid: record.gid, state: Self.stateWait)
+            try? database.updateDownloadState(gid: record.gid, state: Self.stateWait)
         }
         hasLoadedInitialQueue = true
         self.initialLoadTask = nil
@@ -106,13 +127,14 @@ public actor DownloadManager {
     /// 添加下载任务 (Fix A-1: 已有 failed/none 状态时自动恢复而非静默忽略)
     public func startDownload(gallery: GalleryInfo, label: String? = nil) async {
         await ensureInitialQueueLoaded()
+        isSuspendedForBackground = false
         // 检查是否已在队列中
         if let existingIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gallery.gid }) {
             let existingState = downloadQueue[existingIndex].state
             if DownloadTaskLifecycle.canResume(from: existingState) {
                 // 已暂停或已失败 → 重置为等待并恢复
                 downloadQueue[existingIndex].state = Self.stateWait
-                try? EhDatabase.shared.updateDownloadState(gid: gallery.gid, state: Self.stateWait)
+                try? database.updateDownloadState(gid: gallery.gid, state: Self.stateWait)
                 if !isRunning { processQueue() }
             }
             // stateWait / stateDownload / stateFinish → 不重复操作
@@ -124,7 +146,7 @@ public actor DownloadManager {
 
         // 持久化到数据库
         let record = gallery.downloadRecord(state: Self.stateWait, label: label)
-        try? EhDatabase.shared.insertDownload(record)
+        try? database.insertDownload(record)
 
         // 启动队列处理
         if !isRunning {
@@ -136,7 +158,7 @@ public actor DownloadManager {
     public func nextOfflineImportGID() async -> Int64 {
         await ensureInitialQueueLoaded()
         let minQueueGID = downloadQueue.map(\.gallery.gid).min() ?? 0
-        let minDatabaseGID = (try? EhDatabase.shared.getAllDownloads().map(\.gid).min()) ?? 0
+        let minDatabaseGID = (try? database.getAllDownloads().map(\.gid).min()) ?? 0
         let currentMin = min(minQueueGID, minDatabaseGID)
         return currentMin < -1_000_000 ? currentMin - 1 : -1_000_001
     }
@@ -145,7 +167,7 @@ public actor DownloadManager {
     public func registerImportedGallery(_ gallery: GalleryInfo, label: String? = nil) async throws {
         await ensureInitialQueueLoaded()
         let record = gallery.downloadRecord(state: Self.stateFinish, label: label)
-        try EhDatabase.shared.insertDownload(record)
+        try database.insertDownload(record)
 
         var task = DownloadTask(gallery: gallery, label: label, state: Self.stateFinish)
         task.downloadedPages = gallery.pages
@@ -159,8 +181,8 @@ public actor DownloadManager {
     /// Persist before publishing; preserve the active task and every task state.
     public func reorderDownloads(moving ids: [Int64], before destination: Int64?) async throws {
         await ensureInitialQueueLoaded()
-        try EhDatabase.shared.reorderDownloads(moving: ids, before: destination)
-        let ranks = Dictionary(uniqueKeysWithValues: try EhDatabase.shared.getAllDownloads()
+        try database.reorderDownloads(moving: ids, before: destination)
+        let ranks = Dictionary(uniqueKeysWithValues: try database.getAllDownloads()
             .enumerated().map { ($0.element.gid, $0.offset) })
         downloadQueue.sort { ranks[$0.gallery.gid, default: .max] < ranks[$1.gallery.gid, default: .max] }
     }
@@ -168,7 +190,7 @@ public actor DownloadManager {
     /// 从数据库重新同步队列（恢复下载记录后立即刷新内存队列，保留正在运行任务的内存状态）
     public func reloadQueueFromDatabase() async {
         await ensureInitialQueueLoaded()
-        guard let records = try? EhDatabase.shared.getAllDownloads() else { return }
+        guard let records = try? database.getAllDownloads() else { return }
         let existingByGID = Dictionary(uniqueKeysWithValues: downloadQueue.map { ($0.gallery.gid, $0) })
         downloadQueue = records.map { record in
             if let existing = existingByGID[record.gid] {
@@ -189,7 +211,7 @@ public actor DownloadManager {
         if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
            downloadQueue[index].state == Self.stateDownload || downloadQueue[index].state == Self.stateWait {
             downloadQueue[index].state = Self.stateNone
-            try? EhDatabase.shared.updateDownloadState(gid: gid, state: Self.stateNone)
+            try? database.updateDownloadState(gid: gid, state: Self.stateNone)
         }
         if activeTask?.gallery.gid == gid {
             let title = activeTask?.gallery.bestTitle ?? ""
@@ -198,6 +220,8 @@ public actor DownloadManager {
             activeTask?.state = Self.stateNone
             activeTask = nil
             activeExecutionTask = nil
+            activeRunID = nil
+            isRunning = false
             execTask?.cancel()
             if let spider {
                 await spider.cancelAll()
@@ -216,13 +240,14 @@ public actor DownloadManager {
         let execTask = activeExecutionTask
         activeTask = nil
         activeExecutionTask = nil
+        activeRunID = nil
         isRunning = false
 
         // 暂停队列中所有等待/下载中的任务
         for i in downloadQueue.indices {
             if downloadQueue[i].state == Self.stateWait || downloadQueue[i].state == Self.stateDownload {
                 downloadQueue[i].state = Self.stateNone
-                try? EhDatabase.shared.updateDownloadState(gid: downloadQueue[i].gallery.gid, state: Self.stateNone)
+                try? database.updateDownloadState(gid: downloadQueue[i].gallery.gid, state: Self.stateNone)
             }
         }
 
@@ -241,10 +266,11 @@ public actor DownloadManager {
     /// 恢复下载（仅影响已暂停或失败任务，避免误重置已完成或正在下载的任务）
     public func resumeDownload(gid: Int64) async {
         await ensureInitialQueueLoaded()
+        isSuspendedForBackground = false
         if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
            DownloadTaskLifecycle.canResume(from: downloadQueue[index].state) {
             downloadQueue[index].state = Self.stateWait
-            try? EhDatabase.shared.updateDownloadState(gid: gid, state: Self.stateWait)
+            try? database.updateDownloadState(gid: gid, state: Self.stateWait)
             if !isRunning {
                 processQueue()
             }
@@ -264,6 +290,8 @@ public actor DownloadManager {
             let execTask = activeExecutionTask
             activeTask = nil
             activeExecutionTask = nil
+            activeRunID = nil
+            isRunning = false
             execTask?.cancel()
             if let spider {
                 await spider.cancelAll()
@@ -272,7 +300,7 @@ public actor DownloadManager {
         }
 
         downloadQueue.removeAll { $0.gallery.gid == gid }
-        try? EhDatabase.shared.deleteDownload(gid: gid)
+        try? database.deleteDownload(gid: gid)
 
         if deleteFiles {
             // 清除 SpiderDen 阅读缓存
@@ -321,9 +349,9 @@ public actor DownloadManager {
             if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) {
                 downloadQueue[index].label = label
                 // 同步到数据库
-                if var record = try? EhDatabase.shared.getDownload(gid: gid) {
+                if var record = try? database.getDownload(gid: gid) {
                     record.label = label
-                    try? EhDatabase.shared.updateDownload(record)
+                    try? database.updateDownload(record)
                 }
             }
         }
@@ -343,27 +371,30 @@ public actor DownloadManager {
 
     // MARK: - 后台任务支持
 
-    /// 暂停当前活跃下载 (用于后台任务过期时, 保留 stateWait 以便恢复)
+    /// 暂停当前活跃下载 (用于后台任务过期时, 保留 stateWait 以便恢复，且不立即重启队列)
     public func pauseActiveIfNeeded() {
+        isSuspendedForBackground = true
         guard let task = activeTask else { return }
         let execTask = activeExecutionTask
         activeExecutionTask = nil
+        activeRunID = nil
         execTask?.cancel()
         if let spider = task.spider {
             Task { await spider.cancelAll() }
         }
         if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == task.gallery.gid }) {
             downloadQueue[index].state = Self.stateWait
-            try? EhDatabase.shared.updateDownloadState(gid: task.gallery.gid, state: Self.stateWait)
+            try? database.updateDownloadState(gid: task.gallery.gid, state: Self.stateWait)
         }
         activeTask = nil
         isRunning = false
         Task { await listener?.onDownloadPause(gid: task.gallery.gid, title: task.gallery.bestTitle) }
     }
 
-    /// 恢复队列处理 (用于 BGProcessingTask 唤醒时)
+    /// 恢复队列处理 (用于前台恢复或 BGProcessingTask 唤醒时)
     public func resumeAllWaiting() async {
         await ensureInitialQueueLoaded()
+        isSuspendedForBackground = false
         guard !isRunning else { return }
         if downloadQueue.contains(where: { $0.state == Self.stateWait }) {
             processQueue()
@@ -393,6 +424,10 @@ public actor DownloadManager {
     // MARK: - 队列处理
 
     private func processQueue() {
+        guard !isSuspendedForBackground else {
+            isRunning = false
+            return
+        }
         guard activeTask == nil else { return }
 
         // 找到下一个等待中的任务
@@ -401,33 +436,51 @@ public actor DownloadManager {
             return
         }
 
+        let runID = UUID()
         isRunning = true
         downloadQueue[nextIndex].state = Self.stateDownload
         activeTask = downloadQueue[nextIndex]
+        activeRunID = runID
 
         let gid = downloadQueue[nextIndex].gallery.gid
-        activeExecutionTask = Task { await executeDownload(gid: gid) }
+        activeExecutionTask = Task { await executeDownload(gid: gid, runID: runID) }
     }
 
-    private func executeDownload(gid: Int64) async {
-        guard let initialIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) else {
+    private func executeDownload(gid: Int64, runID: UUID) async {
+        guard activeRunID == runID,
+              downloadQueue.contains(where: { $0.gallery.gid == gid && $0.state == Self.stateDownload }) else {
             return
         }
 
-        // iOS: 申请后台执行时间, 防止进入后台后 ~30 秒被系统杀死
+        // iOS: 申请后台执行时间，并通过 defer 保证所有退出路径均释放 bgTaskId
         #if canImport(UIKit)
         let bgTaskId = await MainActor.run {
             UIApplication.shared.beginBackgroundTask(withName: "EhGalleryDownload") {
                 Task { await DownloadManager.shared.pauseActiveIfNeeded() }
             }
         }
+        defer {
+            Task { @MainActor in
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+            }
+        }
         #endif
 
-        let gallery = downloadQueue[initialIndex].gallery
+        guard activeRunID == runID,
+              let currentStartIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
+              downloadQueue[currentStartIndex].state == Self.stateDownload else {
+            return
+        }
+
+        let gallery = downloadQueue[currentStartIndex].gallery
         let dir = galleryDirectory(gid: gallery.gid, title: gallery.bestTitle)
 
         // 通知监听器下载开始
         await listener?.onDownloadStart(gid: gallery.gid, title: gallery.bestTitle)
+        guard activeRunID == runID,
+              downloadQueue.contains(where: { $0.gallery.gid == gid && $0.state == Self.stateDownload }) else {
+            return
+        }
 
         // 尝试从 .ehviewer 文件读取已有的 SpiderInfo
         var spiderInfo: SpiderInfo
@@ -445,11 +498,12 @@ public actor DownloadManager {
         }
 
         // 创建 SpiderQueen
-        let spider = SpiderQueen(galleryInfo: gallery, spiderInfo: spiderInfo, mode: .download)
+        let spider = spiderFactory?(gallery, spiderInfo, dir)
+            ?? SpiderQueen(galleryInfo: gallery, spiderInfo: spiderInfo, mode: .download, downloadDir: dir)
         if let currentIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) {
             downloadQueue[currentIndex].spider = spider
         }
-        if activeTask?.gallery.gid == gid {
+        if activeRunID == runID, activeTask?.gallery.gid == gid {
             activeTask?.spider = spider
         }
 
@@ -466,32 +520,34 @@ public actor DownloadManager {
         // 开始下载所有页面 (现在 startDownload() 是真正的 async，会等待全部页面完成)
         await spider.startDownload()
 
-        // 下载完成后更新 .ehviewer 文件
+        // 仅在当前 run 仍有效、任务仍在队列中且目录存在时更新 .ehviewer，避免删除或已重跑后旧任务覆盖目录
         let finalInfo = await spider.getSpiderInfo()
-        try? SpiderInfoFile.write(finalInfo, to: dir)
+        if activeRunID == runID,
+           downloadQueue.contains(where: { $0.gallery.gid == gid }),
+           FileManager.default.fileExists(atPath: dir.path) {
+            try? SpiderInfoFile.write(finalInfo, to: dir)
+        }
+
+        // 校验运行身份：若期间被暂停、删除、后台挂起或已被新一轮恢复任务接管，旧运行直接退出
+        guard activeRunID == runID,
+              let finalIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
+              downloadQueue[finalIndex].state == Self.stateDownload else {
+            return
+        }
 
         // 统计下载结果 (对齐 Android DownloadManager.onFinished)
         var finishedCount = 0
-        var failedCount = 0
         for i in 0..<gallery.pages {
             let state = await spider.getPageState(i)
             if state == SpiderQueen.stateFinish {
                 finishedCount += 1
-            } else if state == SpiderQueen.stateFailed {
-                failedCount += 1
             }
         }
 
-        // 下载期间任务可能被暂停、删除，或队列顺序发生变化。按 gid
-        // 重新定位，并且只允许仍处于下载状态的任务提交最终结果。
-        guard let finalIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) else {
-            if activeTask?.gallery.gid == gid { activeTask = nil }
-            processQueue()
-            return
-        }
-        guard downloadQueue[finalIndex].state == Self.stateDownload else {
-            if activeTask?.gallery.gid == gid { activeTask = nil }
-            processQueue()
+        // 统计期间 await 可能重入，再次核对 runID 与状态
+        guard activeRunID == runID,
+              let commitIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }),
+              downloadQueue[commitIndex].state == Self.stateDownload else {
             return
         }
 
@@ -501,21 +557,18 @@ public actor DownloadManager {
             totalPages: gallery.pages
         )
         let success = completionState == Self.stateFinish
-        downloadQueue[finalIndex].state = completionState
-        downloadQueue[finalIndex].downloadedPages = finishedCount
-        try? EhDatabase.shared.updateDownloadState(gid: gallery.gid, state: downloadQueue[finalIndex].state)
+        downloadQueue[commitIndex].state = completionState
+        downloadQueue[commitIndex].downloadedPages = finishedCount
+        try? database.updateDownloadState(gid: gallery.gid, state: downloadQueue[commitIndex].state)
 
         // 通知监听器下载完成
         await listener?.onDownloadFinish(gid: gallery.gid, title: gallery.bestTitle, success: success)
 
-        // iOS: 释放后台执行时间
-        #if canImport(UIKit)
-        await MainActor.run {
-            UIApplication.shared.endBackgroundTask(bgTaskId)
+        if activeRunID == runID {
+            activeTask = nil
+            activeExecutionTask = nil
+            activeRunID = nil
         }
-        #endif
-
-        if activeTask?.gallery.gid == gid { activeTask = nil }
         processQueue()
     }
 

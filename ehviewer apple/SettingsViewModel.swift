@@ -360,6 +360,7 @@ class SettingsViewModel {
             }
         }
         Task { await EhCookieManager.shared.signOut() }
+        WebKitAuthCleaner.clearEhSiteData()
         FavoriteMetadataIndexService.shared.invalidateForAccountChange()
         GalleryCache.shared.clearAll()
 
@@ -561,6 +562,10 @@ class SettingsViewModel {
     /// 仅识别包含合法 `.ehviewer` 元数据且 gid 与目录名前缀一致的孤立下载目录，避免误删自定义目录中的用户文件夹。
     func cleanRedundancy() {
         guard !isCleaning else { return }
+        guard !EhDatabase.shared.isDegraded else {
+            cleanResultMessage = AppLocalization.localized("数据库处于降级模式，已禁用冗余清理以保护下载文件")
+            return
+        }
         isCleaning = true
         cleanResultMessage = nil
         pendingOrphanDirs = []
@@ -635,6 +640,7 @@ class SettingsViewModel {
 
         Task {
             let deletedCount: Int? = await Task.detached(priority: .utility) {
+                guard !EhDatabase.shared.isDegraded else { return nil }
                 let fm = FileManager.default
                 let dbGids: Set<Int64>
                 do {

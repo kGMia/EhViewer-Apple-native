@@ -33,6 +33,7 @@ nonisolated enum ICloudSyncError: LocalizedError {
     case downloadingRemoteSnapshot
     case corruptedRemoteSnapshot(String)
     case unsupportedSchemaVersion(Int)
+    case degradedDatabase
 
     var errorDescription: String? {
         switch self {
@@ -42,6 +43,8 @@ nonisolated enum ICloudSyncError: LocalizedError {
             return AppLocalization.format("云端同步快照解析失败，已中止覆盖写入以保护云端数据：%@", detail)
         case .unsupportedSchemaVersion(let version):
             return AppLocalization.format("云端同步快照版本（v%lld）高于当前客户端，请更新应用后再同步", version)
+        case .degradedDatabase:
+            return AppLocalization.localized("本地数据库处于降级模式，已暂停 iCloud 同步以保护云端数据")
         }
     }
 }
@@ -313,7 +316,8 @@ final class ICloudSyncManager {
     @ObservationIgnored private var isApplyingRemoteChanges = false
     @ObservationIgnored private var isWritingInternalSyncKey = false
     @ObservationIgnored private var isWritingSnapshot = false
-    @ObservationIgnored private var lastObservedSyncableDigest: Int = 0
+    @ObservationIgnored private var lastObservedSettingsDigest: Int = 0
+    @ObservationIgnored private var lastObservedReadingProgressDigest: Int = 0
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
     @ObservationIgnored private var activeSyncTask: Task<Void, Never>?
     @ObservationIgnored private var observerTokens: [NSObjectProtocol] = []
@@ -462,7 +466,8 @@ final class ICloudSyncManager {
             )
         }
 
-        lastObservedSyncableDigest = computeSyncableDefaultsDigest()
+        lastObservedSettingsDigest = computeSettingsDigest()
+        lastObservedReadingProgressDigest = computeReadingProgressDigest()
         observerTokens.append(
             center.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -470,12 +475,20 @@ final class ICloudSyncManager {
                           self.isEnabled,
                           !self.isApplyingRemoteChanges,
                           !self.isWritingInternalSyncKey else { return }
-                    let currentDigest = self.computeSyncableDefaultsDigest()
-                    guard currentDigest != self.lastObservedSyncableDigest else { return }
-                    self.lastObservedSyncableDigest = currentDigest
-                    self.isWritingInternalSyncKey = true
-                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: DefaultsKey.localSettingsUpdatedAt)
-                    self.isWritingInternalSyncKey = false
+                    let currentSettingsDigest = self.computeSettingsDigest()
+                    let currentProgressDigest = self.computeReadingProgressDigest()
+                    let settingsChanged = currentSettingsDigest != self.lastObservedSettingsDigest
+                    let progressChanged = currentProgressDigest != self.lastObservedReadingProgressDigest
+                    guard settingsChanged || progressChanged else { return }
+                    if settingsChanged {
+                        self.lastObservedSettingsDigest = currentSettingsDigest
+                        self.isWritingInternalSyncKey = true
+                        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: DefaultsKey.localSettingsUpdatedAt)
+                        self.isWritingInternalSyncKey = false
+                    }
+                    if progressChanged {
+                        self.lastObservedReadingProgressDigest = currentProgressDigest
+                    }
                     self.scheduleDebouncedSync()
                 }
             }
@@ -528,6 +541,10 @@ final class ICloudSyncManager {
     }
 
     private func performFullSync() async {
+        guard !EhDatabase.shared.isDegraded else {
+            status = .failed(ICloudSyncError.degradedDatabase.localizedDescription)
+            return
+        }
         guard let bookmarkData = UserDefaults.standard.data(forKey: DefaultsKey.folderBookmark) else {
             status = .needsFolder
             return
@@ -587,7 +604,8 @@ final class ICloudSyncManager {
             if outcome.appliedRemoteWatchLater {
                 NotificationCenter.default.post(name: .watchLaterChanged, object: nil)
             }
-            lastObservedSyncableDigest = computeSyncableDefaultsDigest()
+            lastObservedSettingsDigest = computeSettingsDigest()
+            lastObservedReadingProgressDigest = computeReadingProgressDigest()
 
             let now = Date()
             lastSyncDate = now
@@ -657,7 +675,7 @@ final class ICloudSyncManager {
         )
     }
 
-    private func computeSyncableDefaultsDigest() -> Int {
+    private func computeSettingsDigest() -> Int {
         let defaults = UserDefaults.standard
         var hasher = Hasher()
         for key in Self.syncableSettingKeys {
@@ -667,6 +685,12 @@ final class ICloudSyncManager {
             }
         }
         hasher.combine(defaults.stringArray(forKey: "blocked_gallery_tags") ?? [])
+        return hasher.finalize()
+    }
+
+    private func computeReadingProgressDigest() -> Int {
+        let defaults = UserDefaults.standard
+        var hasher = Hasher()
         hasher.combine(defaults.object(forKey: "eh_last_reading_gid") as? Int64 ?? 0)
         hasher.combine(defaults.double(forKey: "eh_last_reading_time"))
         let progressTimestamps = defaults.dictionaryRepresentation()
@@ -766,8 +790,12 @@ final class ICloudSyncManager {
         database db: EhDatabase = .shared,
         input: ICloudSyncMergeInput,
         filePresenter: SyncFilePresenter? = nil,
-        refreshedBookmarkData: Data? = nil
+        refreshedBookmarkData: Data? = nil,
+        allowDegradedDatabase: Bool = false
     ) async throws -> ICloudSyncOutcome {
+        if db.isDegraded && !allowDegradedDatabase {
+            throw ICloudSyncError.degradedDatabase
+        }
         let fm = FileManager.default
         if !fm.fileExists(atPath: directoryURL.path) {
             try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
@@ -814,6 +842,7 @@ final class ICloudSyncManager {
         let coordinator = NSFileCoordinator(filePresenter: filePresenter)
         var readCoordError: NSError?
         var decodeError: Error?
+        var maxSeenSchemaVersion = 0
 
         coordinator.coordinate(readingItemAt: snapshotURL, options: [], error: &readCoordError) { url in
             let decoder = JSONDecoder()
@@ -822,20 +851,33 @@ final class ICloudSyncManager {
             if fm.fileExists(atPath: url.path) {
                 do {
                     let data = try Data(contentsOf: url)
-                    if !data.isEmpty {
-                        remoteSnapshot = try decoder.decode(ICloudSyncSnapshot.self, from: data)
+                    if data.isEmpty {
+                        decodeError = ICloudSyncError.corruptedRemoteSnapshot("空快照文件（0 字节）")
+                    } else {
+                        let decoded = try decoder.decode(ICloudSyncSnapshot.self, from: data)
+                        maxSeenSchemaVersion = max(maxSeenSchemaVersion, decoded.schemaVersion)
+                        remoteSnapshot = decoded
                     }
                 } catch {
                     decodeError = error
                 }
             }
 
-            if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: url), !conflicts.isEmpty {
+            if decodeError == nil,
+               let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: url),
+               !conflicts.isEmpty {
                 for version in conflicts {
                     do {
                         let conflictData = try Data(contentsOf: version.url)
-                        guard !conflictData.isEmpty else { continue }
+                        if conflictData.isEmpty {
+                            decodeError = ICloudSyncError.corruptedRemoteSnapshot("冲突快照为空（0 字节）")
+                            break
+                        }
                         let conflictSnapshot = try decoder.decode(ICloudSyncSnapshot.self, from: conflictData)
+                        maxSeenSchemaVersion = max(maxSeenSchemaVersion, conflictSnapshot.schemaVersion)
+                        if conflictSnapshot.schemaVersion > ICloudSyncSnapshot.currentSchemaVersion {
+                            break
+                        }
                         if let existing = remoteSnapshot {
                             remoteSnapshot = mergeSnapshots(existing, conflictSnapshot)
                         } else {
@@ -844,6 +886,8 @@ final class ICloudSyncManager {
                         resolvedConflictURLs.insert(version.url)
                     } catch {
                         debugLog("[ICloudSync] Failed to decode conflict version: \(error)")
+                        decodeError = error
+                        break
                     }
                 }
             }
@@ -851,10 +895,11 @@ final class ICloudSyncManager {
         if let readCoordError { throw readCoordError }
         if let decodeError {
             debugLog("[ICloudSync] Aborting sync because remote snapshot failed to decode: \(decodeError)")
+            if let syncError = decodeError as? ICloudSyncError { throw syncError }
             throw ICloudSyncError.corruptedRemoteSnapshot(decodeError.localizedDescription)
         }
-        if let remoteSnapshot, remoteSnapshot.schemaVersion > ICloudSyncSnapshot.currentSchemaVersion {
-            throw ICloudSyncError.unsupportedSchemaVersion(remoteSnapshot.schemaVersion)
+        if maxSeenSchemaVersion > ICloudSyncSnapshot.currentSchemaVersion {
+            throw ICloudSyncError.unsupportedSchemaVersion(maxSeenSchemaVersion)
         }
 
         let remote = remoteSnapshot ?? ICloudSyncSnapshot()
@@ -1385,7 +1430,7 @@ final class ICloudSyncManager {
         }
 
         return ICloudSyncSnapshot(
-            schemaVersion: ICloudSyncSnapshot.currentSchemaVersion,
+            schemaVersion: max(base.schemaVersion, incoming.schemaVersion),
             updatedAt: max(base.updatedAt, incoming.updatedAt),
             settingsUpdatedAt: mergedSettingsUpdatedAt,
             settingsJSONData: mergedSettingsData,
