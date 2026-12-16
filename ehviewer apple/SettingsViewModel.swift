@@ -566,8 +566,13 @@ class SettingsViewModel {
         pendingOrphanDirs = []
         let downloadDir = DownloadManager.shared.downloadDirectory
 
+        enum CleanScanOutcome: Sendable {
+            case success(dirs: [URL], totalSize: Int64)
+            case failure(String)
+        }
+
         Task {
-            let outcome: Result<(dirs: [URL], totalSize: Int64), String> = await Task.detached(priority: .utility) {
+            let outcome: CleanScanOutcome = await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 guard let contents = try? fm.contentsOfDirectory(
                     at: downloadDir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey],
@@ -599,24 +604,24 @@ class SettingsViewModel {
                         }
                     }
                 }
-                return .success((dirs: orphanDirs, totalSize: totalSize))
+                return .success(dirs: orphanDirs, totalSize: totalSize)
             }.value
 
             switch outcome {
             case .failure(let message):
                 self.cleanResultMessage = message
                 self.isCleaning = false
-            case .success(let scan):
-                if scan.dirs.isEmpty {
+            case .success(let dirs, let totalSize):
+                if dirs.isEmpty {
                     self.cleanResultMessage = AppLocalization.localized("没有冗余数据")
                     self.isCleaning = false
                 } else {
                     let formatter = ByteCountFormatter()
                     formatter.allowedUnits = [.useMB, .useGB]
                     formatter.countStyle = .file
-                    self.pendingOrphanDirs = scan.dirs
-                    self.cleanOrphanCount = scan.dirs.count
-                    self.cleanOrphanSize = formatter.string(fromByteCount: scan.totalSize)
+                    self.pendingOrphanDirs = dirs
+                    self.cleanOrphanCount = dirs.count
+                    self.cleanOrphanSize = formatter.string(fromByteCount: totalSize)
                     self.showCleanConfirm = true
                 }
             }
