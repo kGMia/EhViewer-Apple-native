@@ -33,7 +33,7 @@ enum DownloadStatusFilter: String, CaseIterable, Identifiable {
 
 // MARK: - 清理预览数据与弹窗（下载页与设置页共用）
 
-struct DownloadCleanupPreviewItem: Identifiable, Sendable {
+nonisolated struct DownloadCleanupPreviewItem: Identifiable, Sendable {
     let id: String
     let title: String
     let subtitle: String
@@ -1106,7 +1106,7 @@ struct DownloadsView: View {
 
 // MARK: - 磁盘元数据（大小、画质、完整性）
 
-struct DownloadDiskStats: Sendable, Equatable {
+nonisolated struct DownloadDiskStats: Sendable, Equatable {
     let fileSize: Int64
     let pageFileCount: Int
     let directoryExists: Bool
@@ -1967,7 +1967,7 @@ class DownloadsViewModel {
         return maxDim > 0 ? maxDim : nil
     }
 
-    private struct DiskStatInput: Sendable {
+    private nonisolated struct DiskStatInput: Sendable {
         let gid: Int64
         let title: String
         let totalPages: Int
