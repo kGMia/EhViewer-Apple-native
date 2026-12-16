@@ -282,12 +282,18 @@ public final class EhCookieManager: @unchecked Sendable {
     // MARK: - 清除 Cookie
 
     /// 登出: 清除所有 EH/EX Cookie
-    public func signOut() async {
+    public static func isSiteDomain(_ domain: String) -> Bool {
+        let host = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return ["e-hentai.org", "exhentai.org"].contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    @discardableResult
+    public func signOut() async -> Bool {
         await performMutation { [self] in
-            for domain in [Self.domainEhentai, Self.domainExhentai, Self.domainForums] {
-                clearCookiesSync(for: domain)
+            for cookie in storage.cookies ?? [] where Self.isSiteDomain(cookie.domain) {
+                storage.deleteCookie(cookie)
             }
-            EhCredentialStore.clear()
+            return EhCredentialStore.clear()
         }
     }
 

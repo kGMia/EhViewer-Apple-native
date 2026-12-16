@@ -29,15 +29,17 @@ final class FavoriteMetadataIndexService {
     private(set) var revision = 0
 
     @ObservationIgnored private var syncTask: Task<Void, Never>?
-    @ObservationIgnored private var accountGeneration: UInt64 = 0
+    private(set) var session: UUID?
+    private var activeAccount: String?
+
+    var currentSession: UUID? {
+        activeAccount == Self.currentAccountKey() ? session : nil
+    }
     @ObservationIgnored private let refreshInterval: TimeInterval = 6 * 60 * 60
 
     static func currentAccountKey() -> String {
         if let memberId = EhCookieManager.shared.memberId, !memberId.isEmpty {
             return "uid:\(memberId)"
-        }
-        if let userId = AppSettings.shared.userId, !userId.isEmpty {
-            return "uid:\(userId)"
         }
         return "anonymous"
     }
@@ -52,14 +54,21 @@ final class FavoriteMetadataIndexService {
         defaults: UserDefaults = .standard
     ) -> Bool {
         let previousAccount = defaults.string(forKey: Self.activeAccountDefaultsKey)
-        guard previousAccount != accountKey else { return false }
-
-        accountGeneration &+= 1
-        try? database.clearAllFavoriteMetadata()
-        Self.clearLastSyncTimestamps(in: defaults)
-        defaults.set(accountKey, forKey: Self.activeAccountDefaultsKey)
+        guard activeAccount != accountKey || session == nil else { return false }
+        session = nil
+        activeAccount = nil
         indexedCount = 0
         completedPages = 0
+        do {
+            session = try database.openFavoriteIndex(account: accountKey)
+            activeAccount = accountKey
+        } catch {
+            defaults.removeObject(forKey: Self.activeAccountDefaultsKey)
+            lastError = error.localizedDescription
+            return false
+        }
+        if previousAccount != accountKey { Self.clearLastSyncTimestamps(in: defaults) }
+        defaults.set(accountKey, forKey: Self.activeAccountDefaultsKey)
         lastError = nil
         revision &+= 1
         return true
@@ -71,15 +80,20 @@ final class FavoriteMetadataIndexService {
         database: EhDatabase = .shared,
         defaults: UserDefaults = .standard
     ) {
-        accountGeneration &+= 1
+        activeAccount = nil
+        session = nil
         syncTask?.cancel()
         syncTask = nil
-        try? database.clearAllFavoriteMetadata()
+        do {
+            try database.clearAllFavoriteMetadata()
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
         Self.clearLastSyncTimestamps(in: defaults)
         defaults.removeObject(forKey: Self.activeAccountDefaultsKey)
         indexedCount = 0
         completedPages = 0
-        lastError = nil
         revision &+= 1
     }
 
@@ -92,22 +106,25 @@ final class FavoriteMetadataIndexService {
     @discardableResult
     func syncIfNeeded(force: Bool = false) async -> SyncOutcome {
         guard !Task.isCancelled else { return .cancelled }
-        guard !isSyncing else { return .busy }
-
+        guard !AccountSignOut.shared.isRunning, EhCookieManager.shared.isSignedIn else { return .cancelled }
         let accountKey = Self.currentAccountKey()
+        guard accountKey != "anonymous" else { return .cancelled }
         ensureAccountScope(accountKey: accountKey)
-        let generation = accountGeneration
+        guard let session = currentSession else {
+            return .failed(lastError ?? AppLocalization.localized("数据库读取失败"))
+        }
+        guard !isSyncing else { return .busy }
 
         let site = AppSettings.shared.gallerySite
         let defaultsKey = "\(Self.lastSyncKeyPrefix)\(accountKey).\(site.rawValue)"
         let lastSync = UserDefaults.standard.object(forKey: defaultsKey) as? Date
         let siteValue = site.rawValue
         let existingCount = await Task.detached(priority: .utility) {
-            (try? EhDatabase.shared.favoriteMetadataCount(site: siteValue)) ?? 0
+            (try? EhDatabase.shared.favoriteMetadataCount(site: siteValue, session: session)) ?? 0
         }.value
         guard !Task.isCancelled else { return .cancelled }
         guard !isSyncing else { return .busy }
-        guard accountGeneration == generation, Self.currentAccountKey() == accountKey else { return .cancelled }
+        guard currentSession == session else { return .cancelled }
         indexedCount = existingCount
         guard force || existingCount == 0 || lastSync.map({ Date().timeIntervalSince($0) > refreshInterval }) != false else {
             return .unchanged
@@ -128,10 +145,10 @@ final class FavoriteMetadataIndexService {
 
             while visited.insert(href).inserted, completedPages < 2_000 {
                 try Task.checkCancellation()
-                guard accountGeneration == generation, Self.currentAccountKey() == accountKey else { return .cancelled }
+                guard currentSession == session else { return .cancelled }
                 let result = try await EhAPI.shared.getGalleryList(url: href)
                 try Task.checkCancellation()
-                guard accountGeneration == generation, Self.currentAccountKey() == accountKey else { return .cancelled }
+                guard currentSession == session else { return .cancelled }
 
                 let records = result.galleries.map { gallery in
                     defer { serverOrder += 1 }
@@ -143,11 +160,9 @@ final class FavoriteMetadataIndexService {
                     )
                 }
                 try await Task.detached(priority: .utility) {
-                    try EhDatabase.shared.saveFavoriteMetadataPage(records)
+                    try EhDatabase.shared.saveFavoriteMetadataPage(records, session: session)
                 }.value
-                // 若写库期间账号已切换或注销，立即清理刚写入的过期页并返回取消
-                guard accountGeneration == generation, Self.currentAccountKey() == accountKey else {
-                    try? EhDatabase.shared.clearAllFavoriteMetadata()
+                guard currentSession == session else {
                     return .cancelled
                 }
                 completedPages += 1
@@ -166,17 +181,18 @@ final class FavoriteMetadataIndexService {
             // final page. Never prune the previous index in that situation.
             guard reachedEnd else { throw URLError(.badServerResponse) }
             try Task.checkCancellation()
-            guard accountGeneration == generation, Self.currentAccountKey() == accountKey else { return .cancelled }
+            guard currentSession == session else { return .cancelled }
             try await Task.detached(priority: .utility) {
-                try EhDatabase.shared.finishFavoriteMetadataSync(site: site.rawValue, syncID: syncID)
+                try EhDatabase.shared.finishFavoriteMetadataSync(site: siteValue, syncID: syncID, session: session)
             }.value
-            guard accountGeneration == generation, Self.currentAccountKey() == accountKey else {
-                try? EhDatabase.shared.clearAllFavoriteMetadata()
+            guard currentSession == session else {
                 return .cancelled
             }
-            indexedCount = try await Task.detached(priority: .utility) {
-                try EhDatabase.shared.favoriteMetadataCount(site: siteValue)
+            let finalCount = try await Task.detached(priority: .utility) {
+                try EhDatabase.shared.favoriteMetadataCount(site: siteValue, session: session)
             }.value
+            guard currentSession == session else { return .cancelled }
+            indexedCount = finalCount
             UserDefaults.standard.set(Date(), forKey: defaultsKey)
             revision &+= 1
             return .complete
@@ -186,10 +202,12 @@ final class FavoriteMetadataIndexService {
             return .cancelled
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { return .cancelled }
+            guard currentSession == session else { return .cancelled }
             lastError = error.localizedDescription
             let fallbackCount = await Task.detached(priority: .utility) {
-                try? EhDatabase.shared.favoriteMetadataCount(site: siteValue)
+                try? EhDatabase.shared.favoriteMetadataCount(site: siteValue, session: session)
             }.value
+            guard currentSession == session else { return .cancelled }
             indexedCount = fallbackCount ?? indexedCount
             return .failed(error.localizedDescription)
         }

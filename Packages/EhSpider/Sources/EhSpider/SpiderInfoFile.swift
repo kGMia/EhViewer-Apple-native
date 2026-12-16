@@ -99,27 +99,28 @@ public struct SpiderInfoFile: Sendable {
 
     // MARK: - 图片文件检测
 
-    /// 检查画廊目录中已下载的图片页面
-    /// - Parameters:
-    ///   - directory: 画廊目录
-    ///   - totalPages: 总页数
-    /// - Returns: 已下载的页面索引集合
+    private static let imageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".avif", ".bmp"]
+
+    /// 仅接受应用生成的八位页码文件，忽略封面、用户照片、子目录和符号链接。
+    public static func pageIndex(of file: URL) -> Int? {
+        let name = file.deletingPathExtension().lastPathComponent
+        guard imageExtensions.contains("." + file.pathExtension.lowercased()),
+              name.utf8.count == 8, name.utf8.allSatisfy({ (48...57).contains($0) }),
+              let page = Int(name), page > 0,
+              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false else { return nil }
+        return page - 1
+    }
+
     public static func getDownloadedPages(in directory: URL, totalPages: Int) -> Set<Int> {
-        var downloaded = Set<Int>()
-
-        for pageIndex in 0..<totalPages {
-            // 尝试常见图片扩展名
-            for ext in [".jpg", ".png", ".gif", ".webp"] {
-                let filename = String(format: "%08d%@", pageIndex + 1, ext)
-                let fileURL = directory.appendingPathComponent(filename)
-                if FileManager.default.fileExists(atPath: fileURL.path) {
-                    downloaded.insert(pageIndex)
-                    break
-                }
-            }
-        }
-
-        return downloaded
+        guard totalPages > 0, let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return Set(files.compactMap { file in
+            guard let index = pageIndex(of: file), index < totalPages else { return nil }
+            return index
+        })
     }
 
     /// 获取页面的本地图片 URL (如果存在)
@@ -128,7 +129,7 @@ public struct SpiderInfoFile: Sendable {
     ///   - pageIndex: 页面索引 (0-based)
     /// - Returns: 本地图片 URL，不存在返回 nil
     public static func getLocalImageURL(in directory: URL, pageIndex: Int) -> URL? {
-        for ext in [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".avif", ".bmp"] {
+        for ext in imageExtensions {
             let filename = String(format: "%08d%@", pageIndex + 1, ext)
             let fileURL = directory.appendingPathComponent(filename)
             if FileManager.default.fileExists(atPath: fileURL.path) {

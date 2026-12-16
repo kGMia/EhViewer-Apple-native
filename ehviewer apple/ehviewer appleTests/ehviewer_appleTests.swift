@@ -6,6 +6,8 @@
 //
 
 import Testing
+import SQLite3
+import CryptoKit
 import AppKit
 import ImageIO
 import EhModels
@@ -55,13 +57,15 @@ private actor PreviewPaginationProbe {
 private actor GalleryUpdateResponseGate {
     private var started = false
     private var startedWaiter: CheckedContinuation<Void, Never>?
-    private var responseWaiter: CheckedContinuation<Void, Never>?
+    private var responseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
 
     func holdResponse() async {
         started = true
         startedWaiter?.resume()
         startedWaiter = nil
-        await withCheckedContinuation { responseWaiter = $0 }
+        guard !released else { return }
+        await withCheckedContinuation { responseWaiters.append($0) }
     }
 
     func waitForRequest() async {
@@ -70,8 +74,12 @@ private actor GalleryUpdateResponseGate {
     }
 
     func releaseResponse() {
-        responseWaiter?.resume()
-        responseWaiter = nil
+        released = true
+        let pending = responseWaiters
+        responseWaiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
     }
 }
 
@@ -173,11 +181,12 @@ struct ehviewer_appleTests {
             GalleryInfo(gid: 902, token: "landscape", title: "Landscape", rating: 5,
                         thumbWidth: 800, thumbHeight: 320)
         ]
+        let session = try database.openFavoriteIndex(account: "test")
         try database.saveFavoriteMetadataPage(galleries.enumerated().map { index, gallery in
             gallery.favoriteMetadataRecord(site: .eHentai, serverOrder: index, syncID: "dimensions")
-        })
+        }, session: session)
         for sort in FavoriteMetadataSort.allCases {
-            let records = try database.fetchFavoriteMetadata(site: EhSite.eHentai.rawValue, sort: sort)
+            let records = try database.fetchFavoriteMetadata(site: EhSite.eHentai.rawValue, sort: sort, session: session)
             #expect(records.count == 2)
             for record in records {
                 let source = try #require(galleries.first { $0.gid == record.gid })
@@ -198,8 +207,9 @@ struct ehviewer_appleTests {
         #expect(decoded.thumbWidth == nil && decoded.thumbHeight == nil)
         #expect(decoded.galleryInfo.thumbWidth == 0 && decoded.galleryInfo.thumbHeight == 0)
         let database = try EhDatabase(inMemory: true)
-        try database.saveFavoriteMetadataPage([decoded])
-        let restored = try #require(database.fetchFavoriteMetadata(site: EhSite.eHentai.rawValue).first)
+        let session = try database.openFavoriteIndex(account: "legacy")
+        try database.saveFavoriteMetadataPage([decoded], session: session)
+        let restored = try #require(database.fetchFavoriteMetadata(site: EhSite.eHentai.rawValue, session: session).first)
         #expect(restored.thumbWidth == nil && restored.thumbHeight == nil)
     }
 
@@ -1573,16 +1583,22 @@ struct ehviewer_appleTests {
         _ = service.ensureAccountScope(accountKey: "uid:1001", database: db, defaults: defaults)
         let rec = GalleryInfo(gid: 777, token: "tok", title: "Account A Fav")
             .favoriteMetadataRecord(site: .eHentai, serverOrder: 0, syncID: "s1")
-        try db.saveFavoriteMetadataPage([rec])
-        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue) == 1)
+        let first = try #require(service.session)
+        try db.saveFavoriteMetadataPage([rec], session: first)
+        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue, session: first) == 1)
 
         // 同一账号不应清空索引
         #expect(!service.ensureAccountScope(accountKey: "uid:1001", database: db, defaults: defaults))
-        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue) == 1)
+        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue, session: first) == 1)
 
         // 切换到另一个账号后，旧账号云收藏索引必须被清空
         #expect(service.ensureAccountScope(accountKey: "uid:2002", database: db, defaults: defaults))
-        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue) == 0)
+        let second = try #require(service.session)
+        #expect(throws: CancellationError.self) { try db.saveFavoriteMetadataPage([rec], session: first) }
+        #expect(throws: CancellationError.self) {
+            _ = try db.fetchFavoriteMetadata(site: EhSite.eHentai.rawValue, session: first)
+        }
+        #expect(try db.favoriteMetadataCount(site: EhSite.eHentai.rawValue, session: second) == 0)
     }
 
     @Test func spiderQueenCancelAllStopsRemainingBatchPages() async throws {
@@ -1673,6 +1689,14 @@ struct ehviewer_appleTests {
         // 第 1 页同时存在缩放与原图缓存时，开启原图下载必须保存原图字节
         #expect(await den.contain(index: 1, preferOriginal: true) == true)
         #expect(await den.read(index: 1) == originalData)
+        try #require(await den.contain(index: 0, preferOriginal: false))
+        SpiderDen.clearCache(forGid: gid, pages: 2)
+        #expect(await den.contain(index: 0, preferOriginal: true) == false)
+        #expect(await den.read(index: 0) == scaledData)
+        #expect(await den.contain(index: 1, preferOriginal: true))
+        #expect(await den.write(data: originalData, index: 0, extension: ".jpg", original: true))
+        #expect(await den.contain(index: 0, preferOriginal: true))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("00000001.png").path))
     }
 
     @Test func iCloudSyncDisabledQuickSearchDoesNotWriteTombstones() async throws {
@@ -1913,6 +1937,153 @@ struct ehviewer_appleTests {
             #expect(starts.value == 1)
             #expect(await manager.getTaskState(gid: 9003) == DownloadManager.stateWait)
         }
+    }
+
+    nonisolated private func isolatedDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @Test func signOutMatchesOnlySiteDomains() {
+        #expect(EhCookieManager.isSiteDomain(".E-Hentai.org"))
+        #expect(EhCookieManager.isSiteDomain("forums.e-hentai.org"))
+        #expect(EhCookieManager.isSiteDomain("exhentai.org"))
+        #expect(!EhCookieManager.isSiteDomain("unrelated-exhentai.org"))
+        #expect(!EhCookieManager.isSiteDomain("e-hentai.org.example"))
+    }
+
+    @Test func truncatedSpiderInfoIsIgnored() {
+        let lines = SpiderInfo(gid: 71, token: "tok", pages: 5).serialize().components(separatedBy: "\n")
+        for count in 0..<lines.count {
+            #expect(SpiderInfo.deserialize(from: lines.prefix(count).joined(separator: "\n")) == nil)
+        }
+        #expect(SpiderInfo.deserialize(from: lines.joined(separator: "\n"))?.pages == 5)
+        #expect(SpiderInfo.deserialize(from: "0\n71\ntok\n1\n0\n5")?.pages == 5)
+    }
+
+    @Test func iCloudSnapshotChangedBeforeCommitPreservesNewBytes() throws {
+        let root = try isolatedDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("snapshot.json")
+        let previous = Data(#"{"schemaVersion":2}"#.utf8)
+        for newer in [Data(#"{"schemaVersion":3}"#.utf8), Data(#"{"schemaVersion":2,"history":[]}"#.utf8)] {
+            try newer.write(to: file)
+            do {
+                try ICloudSyncManager.commitSnapshot(previous, at: file, coordinator: NSFileCoordinator(),
+                    snapshotDigest: SHA256.hash(data: previous), conflictDigests: [:])
+                Issue.record("Changed snapshot was overwritten")
+            } catch ICloudSyncError.snapshotChanged {}
+            #expect(try Data(contentsOf: file) == newer)
+        }
+    }
+
+    @Test func downloadDeleteIsIdempotentForUnrelatedFiles() async throws {
+        let base = try isolatedDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let db = try EhDatabase(inMemory: true)
+        let manager = DownloadManager(database: db, downloadDirectory: base)
+        let gid = Int64.random(in: 1_000_000_000_000...1_999_999_999_999)
+        let gallery = GalleryInfo(gid: gid, token: "tok", title: "test", pages: 1)
+        try await manager.registerImportedGallery(gallery)
+        let owned = manager.galleryDirectory(gid: gid, title: "test")
+        try SpiderInfoFile.write(SpiderInfo(gid: gid, token: "tok", pages: 1), to: owned)
+        let file = base.appendingPathComponent("\(gid)-notes.txt")
+        let folder = base.appendingPathComponent("\(gid)-photos", isDirectory: true)
+        let payload = Data("personal".utf8)
+        try payload.write(to: file)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try payload.write(to: folder.appendingPathComponent("personal.jpg"))
+        await manager.deleteDownload(gid: gid, deleteFiles: true)
+        try #require(!FileManager.default.fileExists(atPath: owned.path))
+        try #require(FileManager.default.fileExists(atPath: file.path))
+        try #require(FileManager.default.fileExists(atPath: folder.path))
+        await manager.deleteDownload(gid: gid, deleteFiles: true)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        #expect(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    @Test func localOfflineImportExcludedFromOrphanCleanup() throws {
+        let base = try isolatedDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let dir = base.appendingPathComponent("-1000001-Local", isDirectory: true)
+        try SpiderInfoFile.write(SpiderInfo(gid: -1000001, token: "offline", pages: 1), to: dir)
+        try Data([1, 2, 3]).write(to: dir.appendingPathComponent("00000001.jpg"))
+        #expect(DownloadManager.verifiedDownloadInfo(in: dir)?.gid == -1000001)
+        #expect(DownloadManager.verifiedDownloadGalleryGID(in: dir) == nil)
+    }
+
+    @Test @MainActor func favoriteFailedClearMustNotSwitchIndexToNewAccount() throws {
+        let root = try isolatedDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("fav.sqlite").path
+        let db = try EhDatabase(customPath: path)
+        let suite = "FavoriteSwitch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = FavoriteMetadataIndexService()
+        _ = service.ensureAccountScope(accountKey: "uid:1001", database: db, defaults: defaults)
+        let sample = GalleryInfo(gid: 900, token: "tok", title: "A only")
+            .favoriteMetadataRecord(site: .eHentai, serverOrder: 0, syncID: "A")
+        let first = try #require(service.session)
+        try db.saveFavoriteMetadataPage([sample], session: first)
+        var handle: OpaquePointer?
+        try #require(sqlite3_open(path, &handle) == SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        let trigger = "CREATE TRIGGER test_failure BEFORE DELETE ON favoriteMetadataIndex BEGIN SELECT RAISE(ABORT,'test failed clear'); END"
+        try #require(sqlite3_exec(handle, trigger, nil, nil, nil) == SQLITE_OK)
+        _ = service.ensureAccountScope(accountKey: "uid:2002", database: db, defaults: defaults)
+        let persistedAccount = defaults.string(forKey: "favoriteMetadataIndex.activeAccount")
+        #expect(service.session == nil)
+        #expect(persistedAccount != "uid:2002")
+        try #require(sqlite3_exec(handle, "DROP TRIGGER test_failure", nil, nil, nil) == SQLITE_OK)
+        _ = service.ensureAccountScope(accountKey: "uid:2002", database: db, defaults: defaults)
+        let second = try #require(service.session)
+        let visibleTitles = try db.fetchFavoriteMetadata(site: EhSite.eHentai.rawValue, session: second).map(\.title)
+        #expect(visibleTitles == [])
+    }
+
+    @Test func downloadFirstDeleteMustNotTargetUnownedLegacyPath() async throws {
+        let base = try isolatedDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let db = try EhDatabase(inMemory: true)
+        let manager = DownloadManager(database: db, downloadDirectory: base)
+        let title = String(repeating: "L", count: 125)
+        let gid = Int64.random(in: 2_000_000_000_000...2_999_999_999_999)
+        let gallery = GalleryInfo(gid: gid, token: "tok", title: title, pages: 1)
+        try await manager.registerImportedGallery(gallery)
+        let canonical = base.appendingPathComponent(SpiderDen.galleryDirectoryName(gid: gid, title: title))
+        try SpiderInfoFile.write(SpiderInfo(gid: gid, token: "tok", pages: 1), to: canonical)
+        let legacy = base.appendingPathComponent(SpiderDen.sanitizeFilename("\(gid)-\(title)"))
+        try #require(legacy != canonical)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let unrelated = canonical.appendingPathComponent("notes.txt")
+        try Data("notes".utf8).write(to: unrelated)
+        let personal = legacy.appendingPathComponent("family.jpg")
+        try Data("keep".utf8).write(to: personal)
+        try #require(DownloadManager.verifiedDownloadGalleryGID(in: legacy) == nil)
+        await manager.deleteDownload(gid: gid, deleteFiles: true)
+        #expect(FileManager.default.fileExists(atPath: personal.path))
+        #expect(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
+    @Test func downloadCleanupPreservesUnrelatedFilesAndRejectsLinks() throws {
+        let root = try isolatedDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("23-gallery")
+        try SpiderInfoFile.write(SpiderInfo(gid: 23, token: "tok", pages: 1), to: dir)
+        let alias = root.appendingPathComponent("23-alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: dir)
+        let page = dir.appendingPathComponent("00000001.jpg")
+        let other = dir.appendingPathComponent("00000002.jpg")
+        try Data([1]).write(to: page)
+        try Data([2]).write(to: other)
+        #expect(!DownloadManager.removeOwnedPages(in: alias, gid: 23, token: "tok"))
+        #expect(!DownloadManager.removeOwnedPages(in: dir, gid: 23, token: "other"))
+        #expect(try Data(contentsOf: page) == Data([1]))
+        #expect(DownloadManager.removeOwnedPages(in: dir, gid: 23, token: "tok"))
+        #expect(!FileManager.default.fileExists(atPath: page.path))
+        #expect(try Data(contentsOf: other) == Data([2]))
     }
 
     @Test func rateLimiterPacesConcurrentApiRequests() async {

@@ -796,3 +796,11 @@
 "暂停或继续下载" = "Pause or Resume Download";
 "已暂停" = "Paused";
 "继续下载" = "Resume Download";
+
+"本地数据库需要恢复，已暂停 iCloud 同步以保护云端数据" = "iCloud sync is paused until the local database is restored.";
+"本地数据库需要恢复，已暂停冗余清理以保护下载文件" = "Cleanup is paused until the local database is restored.";
+"同步期间云端文件已更改，已保留新版本，请重新同步" = "The cloud file changed during sync. The newer version was preserved. Sync again.";
+"正在注销…" = "Signing out…";
+"钥匙串凭据未清除，请重试注销" = "Could not remove credentials from Keychain. Try signing out again.";
+"仅清除下载页和下载标记，将保留本地导入作品及其他文件。" = "Only downloaded pages and metadata will be removed. Local imports and other files will be kept.";
+"已清理 %lld 个下载项目" = "Cleaned up %lld downloads";

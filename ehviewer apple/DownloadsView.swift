@@ -6,9 +6,11 @@
 //
 
 import SwiftUI
+import ImageIO
 import UniformTypeIdentifiers
 import EhModels
 import EhDownload
+import EhSpider
 import EhDatabase
 import EhSettings
 #if os(macOS)
@@ -29,6 +31,117 @@ enum DownloadStatusFilter: String, CaseIterable, Identifiable {
     var localizedTitle: String { AppLocalization.localized(rawValue) }
 }
 
+// MARK: - 清理预览数据与弹窗（下载页与设置页共用）
+
+struct DownloadCleanupPreviewItem: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let sizeBytes: Int64
+}
+
+struct DownloadCleanupPreviewSheet: View {
+    let title: String
+    let notice: String
+    let items: [DownloadCleanupPreviewItem]
+    let totalBytes: Int64
+    let confirmLabel: String
+    var isExecuting: Bool = false
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    private var formattedTotalBytes: String {
+        totalBytes.formatted(.byteCount(style: .file).locale(AppLocalization.locale))
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("待清理项目")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(AppLocalization.format("%lld 项", items.count))
+                                .font(.title3.weight(.semibold))
+                                .monospacedDigit()
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text("预计释放空间")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(formattedTotalBytes)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section(AppLocalization.format("待清理文件列表（%lld）", items.count)) {
+                    ForEach(items) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.subheadline)
+                                    .lineLimit(2)
+                                if !item.subtitle.isEmpty {
+                                    Text(item.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Text(item.sizeBytes.formatted(.byteCount(style: .file).locale(AppLocalization.locale)))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .centeredSecondaryNavigationTitle()
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { onCancel() }
+                        .disabled(isExecuting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(confirmLabel, role: .destructive) { onConfirm() }
+                        .disabled(isExecuting || items.isEmpty)
+                }
+            }
+            .overlay {
+                if isExecuting {
+                    ProgressView("正在清理…")
+                        .padding(20)
+                        .adaptiveGlassSurface(in: RoundedRectangle(cornerRadius: 18))
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 440, idealWidth: 520, minHeight: 360, idealHeight: 480)
+        #else
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #endif
+    }
+}
+
 struct DownloadsView: View {
     @State private var vm = DownloadsViewModel()
     @Environment(\.readerPresentationAction) private var readerPresentationAction
@@ -42,9 +155,9 @@ struct DownloadsView: View {
 
     private var floatingHeaderInset: CGFloat {
         #if os(macOS)
-        104
+        148
         #else
-        isPushed ? 104 : 44
+        isPushed ? 148 : 88
         #endif
     }
 
@@ -110,11 +223,19 @@ struct DownloadsView: View {
             Group {
                 // 内容
                 if filteredTasks.isEmpty {
-                    ContentUnavailableView(
-                        emptyTitle,
-                        systemImage: "arrow.down.circle",
-                        description: Text(emptyDescription)
-                    )
+                    VStack(spacing: 0) {
+                        if !vm.tasks.isEmpty {
+                            downloadOverviewBar
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 8)
+                        }
+                        ContentUnavailableView(
+                            emptyTitle,
+                            systemImage: "arrow.down.circle",
+                            description: Text(emptyDescription)
+                        )
+                        .frame(maxHeight: .infinity)
+                    }
                     .padding(.top, floatingHeaderInset)
                 } else {
                     downloadList
@@ -139,6 +260,9 @@ struct DownloadsView: View {
 
                 // 标签选择栏
                 labelPicker
+
+                // 状态筛选栏（带数量徽标）
+                statusFilterBar
             }
             .zIndex(10)
         }
@@ -160,6 +284,18 @@ struct DownloadsView: View {
                 batchMoveLabelSheet
             }
             .sheet(isPresented: $showGalleryUpdates) { GalleryUpdatesView() }
+            .sheet(item: $vm.cleanupPreview) { preview in
+                DownloadCleanupPreviewSheet(
+                    title: preview.title,
+                    notice: preview.notice,
+                    items: preview.items,
+                    totalBytes: preview.totalBytes,
+                    confirmLabel: preview.confirmLabel,
+                    isExecuting: vm.isExecutingCleanup,
+                    onConfirm: { vm.confirmCleanup() },
+                    onCancel: { vm.cancelCleanup() }
+                )
+            }
             #if os(iOS)
             .sheet(item: $shareZipItem) { item in
                 SystemShareSheet(items: [item.url])
@@ -180,9 +316,21 @@ struct DownloadsView: View {
             } message: {
                 Text(offlineImportResultMessage ?? "")
             }
+            .alert("清理下载", isPresented: Binding(
+                get: { vm.cleanupResultMessage != nil },
+                set: { if !$0 { vm.cleanupResultMessage = nil } }
+            )) {
+                Button("好", role: .cancel) { vm.cleanupResultMessage = nil }
+            } message: {
+                Text(vm.cleanupResultMessage ?? "")
+            }
             .overlay {
-                if isExportingZip || isImportingOffline {
-                    ProgressView(isImportingOffline ? "正在导入离线漫画…" : "正在打包纯图片 ZIP…")
+                if isExportingZip || isImportingOffline || vm.isPreparingCleanup {
+                    ProgressView(
+                        vm.isPreparingCleanup
+                            ? "正在扫描待清理文件…"
+                            : (isImportingOffline ? "正在导入离线漫画…" : "正在打包纯图片 ZIP…")
+                    )
                         .padding(20)
                         .glassEffect(.regular, in: .rect(cornerRadius: 18))
                 }
@@ -242,6 +390,61 @@ struct DownloadsView: View {
                     }
                 }
         }
+    }
+
+    // MARK: - 顶部概览栏（下载速度、剩余任务、存储占用）
+
+    private var downloadOverviewBar: some View {
+        HStack(spacing: 0) {
+            overviewMetric(
+                icon: "speedometer",
+                title: "下载速度",
+                value: vm.formattedSpeed,
+                tint: vm.hasActiveDownload ? .blue : .secondary
+            )
+
+            Divider()
+                .frame(height: 28)
+
+            overviewMetric(
+                icon: "tray.and.arrow.down",
+                title: "剩余任务",
+                value: AppLocalization.format("%lld 项", vm.remainingTaskCount),
+                tint: vm.remainingTaskCount > 0 ? .orange : .secondary
+            )
+
+            Divider()
+                .frame(height: 28)
+
+            overviewMetric(
+                icon: "internaldrive",
+                title: "存储占用",
+                value: vm.formattedTotalStorage,
+                tint: .secondary
+            )
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
+        .adaptiveGlassSurface(in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func overviewMetric(icon: String, title: String, value: String, tint: Color) -> some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(AppLocalization.localized(title))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - 过滤后的任务列表
@@ -354,7 +557,8 @@ struct DownloadsView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 4)
         }
         .scrollClipDisabled()
     }
@@ -363,6 +567,69 @@ struct DownloadsView: View {
         LiquidGlassFilterChip(isSelected: isSelected, action: action) {
             Text(title)
         }
+    }
+
+    // MARK: - 状态筛选栏（含数量徽标）
+
+    private var statusFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(DownloadStatusFilter.allCases) { filter in
+                        let count = countForFilter(filter)
+                        let isSelected = statusFilter == filter
+                        LiquidGlassFilterChip(isSelected: isSelected) {
+                            statusFilter = filter
+                            exitSelectMode()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(filter.localizedTitle)
+                                Text("\(count)")
+                                    .font(.caption2.weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(statusBadgeForeground(for: filter, count: count, isSelected: isSelected))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        statusBadgeBackground(for: filter, count: count, isSelected: isSelected),
+                                        in: Capsule()
+                                    )
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
+            .padding(.bottom, 6)
+        }
+        .scrollClipDisabled()
+    }
+
+    private func statusBadgeForeground(for filter: DownloadStatusFilter, count: Int, isSelected: Bool) -> Color {
+        if isSelected { return .white }
+        if count > 0 {
+            switch filter {
+            case .failed: return .red
+            case .downloading: return .blue
+            case .waiting: return .orange
+            default: break
+            }
+        }
+        return .secondary
+    }
+
+    private func statusBadgeBackground(for filter: DownloadStatusFilter, count: Int, isSelected: Bool) -> Color {
+        if isSelected { return .white.opacity(0.22) }
+        if count > 0 {
+            switch filter {
+            case .failed: return .red.opacity(0.14)
+            case .downloading: return .blue.opacity(0.14)
+            case .waiting: return .orange.opacity(0.14)
+            default: break
+            }
+        }
+        return .primary.opacity(0.08)
     }
 
     private func countForFilter(_ filter: DownloadStatusFilter) -> Int {
@@ -461,11 +728,7 @@ struct DownloadsView: View {
                 Picker("状态过滤", selection: $statusFilter) {
                     ForEach(DownloadStatusFilter.allCases) { filter in
                         let count = countForFilter(filter)
-                        if filter == .all {
-                            Text(filter.localizedTitle).tag(filter)
-                        } else {
-                            Text(AppLocalization.format("%@ (%lld)", filter.localizedTitle, count)).tag(filter)
-                        }
+                        Text(AppLocalization.format("%@ (%lld)", filter.localizedTitle, count)).tag(filter)
                     }
                 }
 
@@ -501,11 +764,19 @@ struct DownloadsView: View {
 
                 Divider()
 
+                Button {
+                    vm.prepareRedundancyCleanup()
+                } label: {
+                    Label("清理冗余文件", systemImage: "sparkles")
+                }
+                .disabled(vm.isPreparingCleanup || vm.isExecutingCleanup)
+
                 Button(role: .destructive) {
-                    vm.clearFinished()
+                    vm.prepareFinishedCleanup()
                 } label: {
                     Label("清空已完成", systemImage: "trash")
                 }
+                .disabled(vm.isPreparingCleanup || vm.isExecutingCleanup)
             }
         } label: {
             Label(
@@ -531,6 +802,11 @@ struct DownloadsView: View {
                 .listRowSeparator(.hidden)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+
+            downloadOverviewBar
+                .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 8, trailing: 12))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
 
             if #available(iOS 27.0, macOS 27.0, *) {
                 ForEach(filteredTasks, id: \.gallery.gid) { task in
@@ -613,7 +889,7 @@ struct DownloadsView: View {
 
                 DownloadTaskRow(
                     task: task,
-                    fileSize: vm.fileSizes[task.gallery.gid],
+                    diskStats: vm.diskStats[task.gallery.gid],
                     showsInlineControl: false,
                     isSelectMode: true,
                     onPause: { vm.pauseTask(gid: task.gallery.gid) },
@@ -628,7 +904,7 @@ struct DownloadsView: View {
             // 点击打开阅读器 (使用 fullScreenCover 避免导航栏残留)
             DownloadTaskRow(
                 task: task,
-                fileSize: vm.fileSizes[task.gallery.gid],
+                diskStats: vm.diskStats[task.gallery.gid],
                 onOpen: {
                     #if os(iOS)
                     let route = ReaderWindowRoute(
@@ -828,11 +1104,20 @@ struct DownloadsView: View {
     }
 }
 
+// MARK: - 磁盘元数据（大小、画质、完整性）
+
+struct DownloadDiskStats: Sendable, Equatable {
+    let fileSize: Int64
+    let pageFileCount: Int
+    let directoryExists: Bool
+    let sampleMaxPixelDimension: Int?
+}
+
 // MARK: - Download Task Row
 
 struct DownloadTaskRow: View {
     let task: DownloadTask
-    let fileSize: Int64?
+    let diskStats: DownloadDiskStats?
     var showsInlineControl = true
     var isSelectMode = false
     var onOpen: (() -> Void)?
@@ -852,59 +1137,85 @@ struct DownloadTaskRow: View {
                     .font(.subheadline)
                     .lineLimit(2)
 
-                // 状态
-                HStack(spacing: 8) {
+                // 状态 + 画质 + 完整性标签
+                HStack(spacing: 6) {
                     statusIcon
                     Text(statusText)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(task.state == DownloadManager.stateFailed ? .red : .secondary)
 
-                    Spacer()
+                    metadataPill(text: qualityBadge.text, tint: qualityBadge.tint)
+
+                    if let integrity = integrityBadge {
+                        metadataPill(text: integrity.text, icon: integrity.icon, tint: integrity.tint)
+                    }
+
+                    Spacer(minLength: 4)
 
                     Text(summaryText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
 
-                // 进度条 + 页数详情
-                if task.state == DownloadManager.stateDownload || task.state == DownloadManager.stateWait {
+                // 进度条 + 页数详情（下载中、等待中、已暂停、失败均展示进度）
+                if task.state != DownloadManager.stateFinish {
                     VStack(spacing: 2) {
                         ProgressView(value: progress)
-                            .tint(.accentColor)
+                            .tint(progressTint)
                         HStack {
-                            Text("\(task.downloadedPages)/\(task.gallery.pages)")
+                            Text("\(effectiveDownloadedPages)/\(task.gallery.pages)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .monospacedDigit()
                             Spacer()
-                            Text("\(Int(progress * 100))%")
+                            Text("\(Int((progress * 100).rounded()))%")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .monospacedDigit()
                         }
                     }
                 }
             }
 
             if showsInlineControl, !isSelectMode, task.state != DownloadManager.stateFinish {
-                let controlSize: CGFloat = {
-                    #if os(iOS)
-                    44
-                    #else
-                    34
-                    #endif
-                }()
-                Button {
-                    isActive ? onPause() : onResume()
-                } label: {
-                    Image(systemName: isActive ? "pause.fill" : "play.fill")
-                        .font(.callout.weight(.semibold))
-                        .frame(width: controlSize, height: controlSize)
-                        .contentShape(Circle())
+                if task.state == DownloadManager.stateFailed {
+                    Button {
+                        onResume()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.red)
+                    .adaptiveGlassSurface(in: Capsule(), interactive: true, tint: .red.opacity(0.14))
+                    .help(AppLocalization.localized("重试下载"))
+                    .accessibilityLabel(AppLocalization.localized("重试下载"))
+                } else {
+                    let controlSize: CGFloat = {
+                        #if os(iOS)
+                        44
+                        #else
+                        34
+                        #endif
+                    }()
+                    Button {
+                        isActive ? onPause() : onResume()
+                    } label: {
+                        Image(systemName: isActive ? "pause.fill" : "play.fill")
+                            .font(.callout.weight(.semibold))
+                            .frame(width: controlSize, height: controlSize)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(isActive ? .orange : .green)
+                    .adaptiveGlassSurface(in: Circle(), interactive: true)
+                    .help(AppLocalization.localized(isActive ? "暂停" : "开始"))
+                    .accessibilityLabel(AppLocalization.localized(isActive ? "暂停下载" : "开始下载"))
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(isActive ? .orange : .green)
-                .adaptiveGlassSurface(in: Circle(), interactive: true)
-                .help(AppLocalization.localized(isActive ? "暂停" : "开始"))
-                .accessibilityLabel(AppLocalization.localized(isActive ? "暂停下载" : "开始下载"))
             }
         }
         .contentShape(Rectangle())
@@ -913,12 +1224,18 @@ struct DownloadTaskRow: View {
         }
         .contextMenu {
             if !isSelectMode {
-                // 暂停/恢复
+                // 暂停/恢复/重试
                 if task.state == DownloadManager.stateDownload || task.state == DownloadManager.stateWait {
                     Button {
                         onPause()
                     } label: {
                         Label("暂停", systemImage: "pause")
+                    }
+                } else if task.state == DownloadManager.stateFailed {
+                    Button {
+                        onResume()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
                     }
                 } else if task.state != DownloadManager.stateFinish {
                     Button {
@@ -949,9 +1266,7 @@ struct DownloadTaskRow: View {
                 // Mac: 在 Finder 中显示 (Fix A-3: 使用统一路径算法)
                 if task.state == DownloadManager.stateFinish {
                     Button {
-                        let dirName = DownloadManager.galleryDirectoryName(gid: task.gallery.gid, title: task.gallery.bestTitle)
-                        let dir = DownloadManager.shared.downloadDirectory
-                            .appendingPathComponent(dirName)
+                        let dir = DownloadManager.shared.galleryDirectory(gid: task.gallery.gid, title: task.gallery.bestTitle)
                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir.path)
                     } label: {
                         Label("在 Finder 中显示", systemImage: "folder")
@@ -978,6 +1293,13 @@ struct DownloadTaskRow: View {
                         Label("暂停", systemImage: "pause")
                     }
                     .tint(.orange)
+                } else if task.state == DownloadManager.stateFailed {
+                    Button {
+                        onResume()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                    }
+                    .tint(.red)
                 } else if task.state != DownloadManager.stateFinish {
                     Button {
                         onResume()
@@ -988,6 +1310,22 @@ struct DownloadTaskRow: View {
                 }
             }
         }
+    }
+
+    private func metadataPill(text: String, icon: String? = nil, tint: Color) -> some View {
+        HStack(spacing: 3) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            Text(text)
+                .font(.caption2.weight(.medium))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1.5)
+        .background(tint.opacity(0.12), in: Capsule())
+        .lineLimit(1)
     }
 
     @ViewBuilder
@@ -1057,13 +1395,72 @@ struct DownloadTaskRow: View {
         }
     }
 
+    private var effectiveDownloadedPages: Int {
+        let diskPages = diskStats?.pageFileCount ?? 0
+        let reported = max(task.downloadedPages, diskPages)
+        return task.gallery.pages > 0 ? min(reported, task.gallery.pages) : reported
+    }
+
     private var progress: Double {
         guard task.gallery.pages > 0 else { return 0 }
-        return Double(task.downloadedPages) / Double(task.gallery.pages)
+        return min(1.0, max(0.0, Double(effectiveDownloadedPages) / Double(task.gallery.pages)))
+    }
+
+    private var progressTint: Color {
+        switch task.state {
+        case DownloadManager.stateFailed: return .red
+        case DownloadManager.stateNone: return .secondary
+        default: return .accentColor
+        }
+    }
+
+    private var qualityBadge: (text: String, tint: Color) {
+        if task.gallery.gid < 0 {
+            return (AppLocalization.localized("本地导入"), .teal)
+        }
+        if let maxDim = diskStats?.sampleMaxPixelDimension {
+            if maxDim >= 2400 {
+                return (AppLocalization.localized("原图"), .indigo)
+            } else if maxDim >= 1280 {
+                return (AppLocalization.localized("高清"), .blue)
+            } else {
+                return (AppLocalization.localized("标准"), .secondary)
+            }
+        }
+        if AppSettings.shared.downloadOriginImage {
+            return (AppLocalization.localized("原图"), .indigo)
+        }
+        return (AppLocalization.localized("标准"), .secondary)
+    }
+
+    private var integrityBadge: (text: String, icon: String, tint: Color)? {
+        guard let stats = diskStats else {
+            return task.state == DownloadManager.stateFinish
+                ? (AppLocalization.localized("校验中"), "ellipsis.circle", .secondary)
+                : nil
+        }
+
+        if task.state == DownloadManager.stateFinish {
+            if !stats.directoryExists || stats.pageFileCount == 0 {
+                return (AppLocalization.localized("文件缺失"), "exclamationmark.triangle.fill", .red)
+            }
+            if task.gallery.pages > 0 && stats.pageFileCount < task.gallery.pages {
+                let missing = task.gallery.pages - stats.pageFileCount
+                return (AppLocalization.format("缺 %lld 页", missing), "exclamationmark.triangle.fill", .orange)
+            }
+            return (AppLocalization.localized("完整"), "checkmark.seal.fill", .green)
+        }
+
+        if stats.pageFileCount > 0 && task.gallery.pages > 0 {
+            return (AppLocalization.format("已存 %lld/%lld", stats.pageFileCount, task.gallery.pages), "doc.on.doc", .secondary)
+        }
+        return nil
     }
 
     private var summaryText: String {
-        guard let fileSize else { return AppLocalization.format("%lld 页", task.gallery.pages) }
+        guard let fileSize = diskStats?.fileSize else {
+            return AppLocalization.format("%lld 页", task.gallery.pages)
+        }
         return AppLocalization.format(
             "%lld 页 · %@",
             task.gallery.pages,
@@ -1072,20 +1469,74 @@ struct DownloadTaskRow: View {
     }
 }
 
+// MARK: - 清理预览状态模型
+
+struct DownloadCleanupPreview: Identifiable {
+    enum Mode {
+        case finished(gids: [Int64])
+        case redundancy(targets: [(dir: URL, gid: Int64, token: String)])
+    }
+
+    let id = UUID()
+    let title: String
+    let notice: String
+    let confirmLabel: String
+    let items: [DownloadCleanupPreviewItem]
+    let totalBytes: Int64
+    let mode: Mode
+}
+
 // MARK: - ViewModel
 
 @MainActor
 @Observable
 class DownloadsViewModel {
     var tasks: [DownloadTask] = []
-    /// 从磁盘异步计算的实际文件大小。它不参与每秒任务状态轮询。
-    var fileSizes: [Int64: Int64] = [:]
+    /// 从磁盘异步计算的实际文件大小、已存页数与样本画质。不参与每秒任务状态轮询。
+    var diskStats: [Int64: DownloadDiskStats] = [:]
+    /// 当前实时下载速度（字节/秒）
+    var currentSpeedBytesPerSecond: Int64 = 0
+    /// 清理前预览弹窗数据
+    var cleanupPreview: DownloadCleanupPreview?
+    var isPreparingCleanup = false
+    var isExecutingCleanup = false
+    var cleanupResultMessage: String?
+
     /// 有活跃下载时运行的可取消进度刷新任务。
     private var refreshTask: Task<Void, Never>?
-    private var fileSizeTask: Task<Void, Never>?
+    private var diskStatsTask: Task<Void, Never>?
     private var refreshTick = 0
 
     private(set) var isReordering = false
+
+    var hasActiveDownload: Bool {
+        tasks.contains { $0.state == DownloadManager.stateDownload }
+    }
+
+    var remainingTaskCount: Int {
+        tasks.filter {
+            $0.state == DownloadManager.stateDownload || $0.state == DownloadManager.stateWait
+        }.count
+    }
+
+    var totalStorageBytes: Int64 {
+        diskStats.values.reduce(0) { $0 + $1.fileSize }
+    }
+
+    var formattedSpeed: String {
+        if currentSpeedBytesPerSecond > 0 {
+            let formatted = currentSpeedBytesPerSecond.formatted(.byteCount(style: .file).locale(AppLocalization.locale))
+            return "\(formatted)/s"
+        }
+        return AppLocalization.localized(hasActiveDownload ? "准备中…" : "空闲")
+    }
+
+    var formattedTotalStorage: String {
+        if !tasks.isEmpty && diskStats.isEmpty {
+            return AppLocalization.localized("计算中…")
+        }
+        return totalStorageBytes.formatted(.byteCount(style: .file).locale(AppLocalization.locale))
+    }
 
     func reorder(moving ids: [Int64], before destination: Int64?) async {
         guard !isReordering else { return }
@@ -1099,8 +1550,9 @@ class DownloadsViewModel {
 
     func loadTasks() async {
         let latestTasks = await DownloadManager.shared.getAllTasks()
+        currentSpeedBytesPerSecond = await DownloadManager.shared.currentDownloadSpeed()
         apply(latestTasks)
-        refreshFileSizes(for: latestTasks, includeActive: true)
+        refreshDiskStats(for: latestTasks, includeActive: true)
         updateRefreshTimer()
     }
 
@@ -1120,21 +1572,24 @@ class DownloadsViewModel {
                     }
                     guard let self else { return }
                     let latestTasks = await DownloadManager.shared.getAllTasks()
+                    self.currentSpeedBytesPerSecond = await DownloadManager.shared.currentDownloadSpeed()
                     self.apply(latestTasks)
                     self.refreshTick += 1
                     if self.refreshTick.isMultiple(of: 3) {
-                        self.refreshFileSizes(for: latestTasks, includeActive: true)
+                        self.refreshDiskStats(for: latestTasks, includeActive: true)
                     }
                     let stillActive = latestTasks.contains {
                         $0.state == DownloadManager.stateDownload || $0.state == DownloadManager.stateWait
                     }
                     if !stillActive {
+                        self.currentSpeedBytesPerSecond = 0
                         self.refreshTask = nil
                         return
                     }
                 }
             }
         } else if !hasActive {
+            currentSpeedBytesPerSecond = 0
             stopRefreshing()
         }
     }
@@ -1142,8 +1597,8 @@ class DownloadsViewModel {
     func stopRefreshing() {
         refreshTask?.cancel()
         refreshTask = nil
-        fileSizeTask?.cancel()
-        fileSizeTask = nil
+        diskStatsTask?.cancel()
+        diskStatsTask = nil
     }
 
     func pauseTask(gid: Int64) {
@@ -1185,14 +1640,204 @@ class DownloadsViewModel {
         }
     }
 
-    /// Fix A-2: 清除已完成下载时同时删除文件，释放磁盘空间
-    func clearFinished() {
-        Task {
-            for task in tasks where task.state == DownloadManager.stateFinish {
-                await DownloadManager.shared.deleteDownload(gid: task.gallery.gid, deleteFiles: true)
-            }
-            await loadTasks()
+    /// 清理已完成任务前先扫描文件列表与预计释放空间
+    func prepareFinishedCleanup() {
+        guard !isPreparingCleanup, !isExecutingCleanup else { return }
+        let finished = tasks.filter { $0.state == DownloadManager.stateFinish }
+        guard !finished.isEmpty else {
+            cleanupResultMessage = AppLocalization.localized("没有已完成的下载项目")
+            return
         }
+
+        isPreparingCleanup = true
+        let baseDirectory = DownloadManager.shared.downloadDirectory
+        let inputs = finished.map {
+            DiskStatInput(gid: $0.gallery.gid, title: $0.gallery.bestTitle, totalPages: $0.gallery.pages)
+        }
+        let cachedStats = diskStats
+
+        Task {
+            let measured = await Task.detached(priority: .utility) {
+                var results: [Int64: DownloadDiskStats] = cachedStats
+                let missing = inputs.filter { results[$0.gid] == nil }
+                if !missing.isEmpty {
+                    let newlyMeasured = Self.measureDiskStats(missing, in: baseDirectory)
+                    results.merge(newlyMeasured, uniquingKeysWith: { _, latest in latest })
+                }
+                return results
+            }.value
+
+            self.diskStats.merge(measured, uniquingKeysWith: { _, latest in latest })
+            let items: [DownloadCleanupPreviewItem] = finished.map { task in
+                let stat = measured[task.gallery.gid]
+                let size = stat?.fileSize ?? 0
+                let pages = stat?.pageFileCount ?? task.gallery.pages
+                return DownloadCleanupPreviewItem(
+                    id: "finished-\(task.gallery.gid)",
+                    title: task.gallery.bestTitle,
+                    subtitle: AppLocalization.format("%lld 个图片文件", pages),
+                    sizeBytes: size
+                )
+            }
+            let totalBytes = items.reduce(0) { $0 + $1.sizeBytes }
+            self.cleanupPreview = DownloadCleanupPreview(
+                title: AppLocalization.localized("清空已完成"),
+                notice: AppLocalization.localized("将删除以下已完成下载的记录及已下载图片文件，请确认后继续。"),
+                confirmLabel: AppLocalization.localized("确认清空"),
+                items: items,
+                totalBytes: totalBytes,
+                mode: .finished(gids: finished.map { $0.gallery.gid })
+            )
+            self.isPreparingCleanup = false
+        }
+    }
+
+    /// 清理冗余文件前先扫描孤立目录列表与预计释放空间
+    func prepareRedundancyCleanup() {
+        guard !isPreparingCleanup, !isExecutingCleanup else { return }
+        guard !EhDatabase.shared.isDegraded, !EhDatabase.shared.rebuiltAfterQuarantine else {
+            cleanupResultMessage = AppLocalization.localized("本地数据库需要恢复，已暂停冗余清理以保护下载文件")
+            return
+        }
+
+        isPreparingCleanup = true
+        let downloadDir = DownloadManager.shared.downloadDirectory
+
+        enum ScanOutcome: Sendable {
+            case success(
+                targets: [(dir: URL, gid: Int64, token: String)],
+                items: [DownloadCleanupPreviewItem],
+                totalBytes: Int64
+            )
+            case failure(String)
+        }
+
+        Task {
+            let outcome: ScanOutcome = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                guard let contents = try? fm.contentsOfDirectory(
+                    at: downloadDir,
+                    includingPropertiesForKeys: [.totalFileAllocatedSizeKey],
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    return .failure(AppLocalization.localized("无法读取下载目录"))
+                }
+
+                let dbGids: Set<Int64>
+                do {
+                    dbGids = Set(try EhDatabase.shared.getAllDownloads().map { $0.gid })
+                } catch {
+                    return .failure(AppLocalization.localized("数据库读取失败"))
+                }
+
+                var targets: [(dir: URL, gid: Int64, token: String)] = []
+                var previewItems: [DownloadCleanupPreviewItem] = []
+                var totalBytes: Int64 = 0
+
+                for dir in contents where dir.hasDirectoryPath {
+                    guard let info = DownloadManager.verifiedDownloadInfo(in: dir),
+                          info.gid > 0, !dbGids.contains(info.gid),
+                          let files = try? fm.contentsOfDirectory(
+                              at: dir,
+                              includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey]
+                          ) else { continue }
+
+                    var dirBytes: Int64 = 0
+                    var pageCount = 0
+                    for file in files {
+                        guard let page = SpiderInfoFile.pageIndex(of: file), page < info.pages else { continue }
+                        pageCount += 1
+                        let values = try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+                        dirBytes += Int64(values?.totalFileAllocatedSize ?? values?.fileSize ?? 0)
+                    }
+                    targets.append((dir, info.gid, info.token))
+                    previewItems.append(DownloadCleanupPreviewItem(
+                        id: dir.path,
+                        title: dir.lastPathComponent,
+                        subtitle: AppLocalization.format("%lld 个冗余图片文件", pageCount),
+                        sizeBytes: dirBytes
+                    ))
+                    totalBytes += dirBytes
+                }
+
+                return .success(targets: targets, items: previewItems, totalBytes: totalBytes)
+            }.value
+
+            self.isPreparingCleanup = false
+            switch outcome {
+            case .failure(let message):
+                self.cleanupResultMessage = message
+            case .success(let targets, let items, let totalBytes):
+                if targets.isEmpty {
+                    self.cleanupResultMessage = AppLocalization.localized("没有冗余数据")
+                } else {
+                    self.cleanupPreview = DownloadCleanupPreview(
+                        title: AppLocalization.localized("清理冗余文件"),
+                        notice: AppLocalization.localized("仅清除经校验的下载页和下载标记，将保留本地导入作品及其他文件。"),
+                        confirmLabel: AppLocalization.localized("确认清理"),
+                        items: items,
+                        totalBytes: totalBytes,
+                        mode: .redundancy(targets: targets)
+                    )
+                }
+            }
+        }
+    }
+
+    func confirmCleanup() {
+        guard let preview = cleanupPreview, !isExecutingCleanup else { return }
+        isExecutingCleanup = true
+
+        Task {
+            switch preview.mode {
+            case .finished(let gids):
+                for gid in gids {
+                    await DownloadManager.shared.deleteDownload(gid: gid, deleteFiles: true)
+                }
+                await loadTasks()
+                self.cleanupPreview = nil
+                self.isExecutingCleanup = false
+                self.cleanupResultMessage = AppLocalization.format(
+                    "已清理 %lld 个已完成下载，预计释放 %@",
+                    gids.count,
+                    preview.totalBytes.formatted(.byteCount(style: .file).locale(AppLocalization.locale))
+                )
+            case .redundancy(let targets):
+                let deletedCount: Int? = await Task.detached(priority: .utility) {
+                    guard !EhDatabase.shared.isDegraded, !EhDatabase.shared.rebuiltAfterQuarantine else { return nil }
+                    var deleted = 0
+                    for item in targets {
+                        do {
+                            guard item.gid > 0, try EhDatabase.shared.getDownload(gid: item.gid) == nil else { continue }
+                        } catch {
+                            return nil
+                        }
+                        if DownloadManager.removeOwnedPages(in: item.dir, gid: item.gid, token: item.token) {
+                            deleted += 1
+                        }
+                    }
+                    return deleted
+                }.value
+
+                await loadTasks()
+                self.cleanupPreview = nil
+                self.isExecutingCleanup = false
+                if let deletedCount {
+                    self.cleanupResultMessage = AppLocalization.format(
+                        "已清理 %lld 个冗余目录，释放 %@",
+                        deletedCount,
+                        preview.totalBytes.formatted(.byteCount(style: .file).locale(AppLocalization.locale))
+                    )
+                } else {
+                    self.cleanupResultMessage = AppLocalization.localized("清除失败")
+                }
+            }
+        }
+    }
+
+    func cancelCleanup() {
+        guard !isExecutingCleanup else { return }
+        cleanupPreview = nil
     }
 
     /// 只有展示相关字段发生变化时才替换数组，避免相同的一秒轮询结果
@@ -1213,75 +1858,119 @@ class DownloadsViewModel {
         }
 
         let liveGIDs = Set(latestTasks.map { $0.gallery.gid })
-        if fileSizes.keys.contains(where: { !liveGIDs.contains($0) }) {
-            fileSizes = fileSizes.filter { liveGIDs.contains($0.key) }
+        if diskStats.keys.contains(where: { !liveGIDs.contains($0) }) {
+            diskStats = diskStats.filter { liveGIDs.contains($0.key) }
         }
     }
 
-    private func refreshFileSizes(for tasks: [DownloadTask], includeActive: Bool) {
-        guard fileSizeTask == nil else { return }
+    private func refreshDiskStats(for tasks: [DownloadTask], includeActive: Bool) {
+        guard diskStatsTask == nil else { return }
         let baseDirectory = DownloadManager.shared.downloadDirectory
-        let inputs = tasks.compactMap { task -> FileSizeInput? in
+        let inputs = tasks.compactMap { task -> DiskStatInput? in
             let isActive = task.state == DownloadManager.stateDownload
                 || task.state == DownloadManager.stateWait
-            guard fileSizes[task.gallery.gid] == nil || (includeActive && isActive) else {
+            guard diskStats[task.gallery.gid] == nil || (includeActive && isActive) else {
                 return nil
             }
-            let directoryName = DownloadManager.galleryDirectoryName(
+            return DiskStatInput(
                 gid: task.gallery.gid,
-                title: task.gallery.bestTitle
-            )
-            return FileSizeInput(
-                gid: task.gallery.gid,
-                directory: baseDirectory.appendingPathComponent(directoryName)
+                title: task.gallery.bestTitle,
+                totalPages: task.gallery.pages
             )
         }
         guard !inputs.isEmpty else { return }
 
-        fileSizeTask = Task { [weak self] in
+        diskStatsTask = Task { [weak self] in
             let measured = await Task.detached(priority: .utility) {
-                Self.measureFileSizes(inputs)
+                Self.measureDiskStats(inputs, in: baseDirectory)
             }.value
             guard let self, !Task.isCancelled else { return }
-            self.fileSizes.merge(measured, uniquingKeysWith: { _, latest in latest })
-            self.fileSizeTask = nil
+            self.diskStats.merge(measured, uniquingKeysWith: { _, latest in latest })
+            self.diskStatsTask = nil
         }
     }
 
-    nonisolated private static func measureFileSizes(_ inputs: [FileSizeInput]) -> [Int64: Int64] {
+    nonisolated private static func measureDiskStats(_ inputs: [DiskStatInput], in base: URL) -> [Int64: DownloadDiskStats] {
         let fileManager = FileManager.default
         let resourceKeys: Set<URLResourceKey> = [
             .isRegularFileKey,
+            .isSymbolicLinkKey,
             .fileSizeKey
         ]
-        var result: [Int64: Int64] = [:]
+        var result: [Int64: DownloadDiskStats] = [:]
         result.reserveCapacity(inputs.count)
 
         for input in inputs {
-            guard let enumerator = fileManager.enumerator(
-                at: input.directory,
+            let dir = SpiderDen.getGalleryDownloadDir(gid: input.gid, title: input.title, baseDirectory: base)
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+                result[input.gid] = DownloadDiskStats(
+                    fileSize: 0,
+                    pageFileCount: 0,
+                    directoryExists: false,
+                    sampleMaxPixelDimension: nil
+                )
+                continue
+            }
+
+            guard let contents = try? fileManager.contentsOfDirectory(
+                at: dir,
                 includingPropertiesForKeys: Array(resourceKeys),
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                options: [.skipsHiddenFiles]
             ) else {
-                result[input.gid] = 0
+                result[input.gid] = DownloadDiskStats(
+                    fileSize: 0,
+                    pageFileCount: 0,
+                    directoryExists: true,
+                    sampleMaxPixelDimension: nil
+                )
                 continue
             }
 
             var total: Int64 = 0
-            for case let fileURL as URL in enumerator {
+            var pageIndices = Set<Int>()
+            var sampleImageURL: URL?
+
+            for fileURL in contents {
                 guard let values = try? fileURL.resourceValues(forKeys: resourceKeys),
-                      values.isRegularFile == true
-                else { continue }
+                      values.isRegularFile == true else { continue }
                 total += Int64(values.fileSize ?? 0)
+                if let pageIndex = SpiderInfoFile.pageIndex(of: fileURL),
+                   input.totalPages <= 0 || pageIndex < input.totalPages {
+                    pageIndices.insert(pageIndex)
+                    if sampleImageURL == nil {
+                        sampleImageURL = fileURL
+                    }
+                }
             }
-            result[input.gid] = total
+
+            let maxDim = sampleImageURL.flatMap { readImageMaxPixelDimension(at: $0) }
+            result[input.gid] = DownloadDiskStats(
+                fileSize: total,
+                pageFileCount: pageIndices.count,
+                directoryExists: true,
+                sampleMaxPixelDimension: maxDim
+            )
         }
         return result
     }
 
-    private struct FileSizeInput: Sendable {
+    /// 仅读取图片文件头元数据获取最大边像素，不解码像素缓冲。
+    nonisolated private static func readImageMaxPixelDimension(at url: URL) -> Int? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        let width = props[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let maxDim = max(width, height)
+        return maxDim > 0 ? maxDim : nil
+    }
+
+    private struct DiskStatInput: Sendable {
         let gid: Int64
-        let directory: URL
+        let title: String
+        let totalPages: Int
     }
 }
 

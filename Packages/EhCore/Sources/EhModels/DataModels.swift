@@ -138,7 +138,9 @@ public struct SpiderInfo: Sendable {
             lineIndex = 1
         }
 
-        guard lines.count > lineIndex + 5 else { return nil }
+        // V2 在六行基本字段之外还包含版本头和 previewPerPage。
+        guard lines.count >= (isV2 ? 8 : 6),
+              !isV2 || lines[0] == "VERSION\(Self.version)" else { return nil }
 
         // startPage (hex)
         info.startPage = Int(lines[lineIndex], radix: 16) ?? 0
@@ -166,7 +168,8 @@ public struct SpiderInfo: Sendable {
         }
 
         // pages
-        info.pages = Int(lines[lineIndex]) ?? 0
+        guard let pages = Int(lines[lineIndex]), pages >= 0 else { return nil }
+        info.pages = pages
         lineIndex += 1
 
         // pTokenMap

@@ -92,17 +92,13 @@ public actor SpiderQueen {
         self.galleryInfo = galleryInfo
         self.spiderInfo = spiderInfo
         self.mode = mode
-        self.spiderDen = SpiderDen(galleryInfo: galleryInfo, downloadDir: downloadDir)
+        self.spiderDen = SpiderDen(galleryInfo: galleryInfo, downloadDir: downloadDir, mode: mode == .download ? .download : .read)
         self.customPageLoader = customPageLoader
 
         let pageCount = galleryInfo.pages
         self.pageStates = Array(repeating: Self.stateNone, count: pageCount)
         self.imageUrls = Array(repeating: nil, count: pageCount)
 
-        // 设置 SpiderDen 模式
-        Task {
-            await spiderDen.setMode(mode == .download ? .download : .read)
-        }
     }
 
     // MARK: - 公共接口
@@ -142,9 +138,11 @@ public actor SpiderQueen {
     /// 首轮先为所有未完成页面执行一次首次下载，失败页延后至后续重试轮次，
     /// 避免少数超时页在并发槽位内原地退避睡眠，阻塞后续页面的首次下载。
     public func startDownload() async {
+        guard !Task.isCancelled else { return }
         mode = .download
-        await spiderDen.setMode(.download)
         isDownloadCancelled = false
+        await spiderDen.setMode(.download)
+        guard !Task.isCancelled, !isDownloadCancelled else { return }
 
         activeDownloadTask?.cancel()
         let task = Task { [weak self] in
@@ -390,13 +388,9 @@ public actor SpiderQueen {
             }
 
             // 2.5 如果用户启用了"下载原始图片"且有原图 URL，优先使用
-            let finalImageUrl: String
-            if AppSettings.shared.downloadOriginImage,
-               let origin = originImageUrl, !origin.isEmpty {
-                finalImageUrl = origin
-            } else {
-                finalImageUrl = imageUrl
-            }
+            try Task.checkCancellation()
+            let original = AppSettings.shared.downloadOriginImage ? originImageUrl.flatMap { $0.isEmpty ? nil : $0 } : nil
+            let finalImageUrl = original ?? imageUrl
 
             // 3. URL 有效性
             guard !finalImageUrl.isEmpty else {
@@ -412,7 +406,8 @@ public actor SpiderQueen {
             }
 
             // 5. 下载图片并存储
-            try await downloadAndStore(imageUrl: finalImageUrl, index: index)
+            try await downloadAndStore(imageUrl: finalImageUrl, index: index, original: original != nil)
+            try Task.checkCancellation()
 
             // 6. 保存结果
             imageUrls[index] = finalImageUrl
@@ -460,7 +455,7 @@ public actor SpiderQueen {
     }
 
     /// 下载图片并存储到 SpiderDen (对齐 Android: 共享 session 保持 cookies)
-    private func downloadAndStore(imageUrl: String, index: Int) async throws {
+    private func downloadAndStore(imageUrl: String, index: Int, original: Bool) async throws {
         guard let url = URL(string: imageUrl) else {
             throw SpiderError.invalidUrl
         }
@@ -494,7 +489,8 @@ public actor SpiderQueen {
             throw SpiderError.diskFull
         }
 
-        let success = await spiderDen.write(data: data, index: index, extension: ext)
+        try Task.checkCancellation()
+        let success = await spiderDen.write(data: data, index: index, extension: ext, original: original)
         if !success {
             throw SpiderError.storageFailed
         }

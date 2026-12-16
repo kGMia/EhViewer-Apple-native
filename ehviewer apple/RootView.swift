@@ -99,6 +99,10 @@ struct RootView: View {
                 await postLoginActions()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: AccountSignOut.didSignOut)) { _ in
+            appState.isSignedIn = false
+            showExHAlert = false
+        }
         .onChange(of: appState.isSignedIn) { _, isSignedIn in
             if isSignedIn && credentialsReady {
                 flowStep = .main
@@ -237,14 +241,13 @@ struct RootView: View {
         guard !Task.isCancelled else { return }
 
         // 1. 保存 UID
-        if let uid = EhCookieManager.shared.memberId {
-            AppSettings.shared.userId = uid
-        }
+        guard let uid = EhCookieManager.shared.memberId else { return }
+        AppSettings.shared.userId = uid
 
         // 2. 获取用户资料
         do {
             let profile = try await EhAPI.shared.getProfile()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, EhCookieManager.shared.memberId == uid else { return }
             if let name = profile.displayName {
                 AppSettings.shared.displayName = name
             }
@@ -508,40 +511,47 @@ final class AppState {
         }
     }
 
-    func signOut() {
-        EhCredentialStore.clear()
-        Task { await EhCookieManager.shared.signOut() }
-        WebKitAuthCleaner.clearEhSiteData()
+}
+
+@MainActor
+@Observable
+final class AccountSignOut {
+    static let shared = AccountSignOut()
+    static let didSignOut = Notification.Name("EhViewerDidSignOut")
+    private(set) var isRunning = false
+    private(set) var failure: String?
+
+    func run() async {
+        guard !isRunning else { return }
+        isRunning = true
+        defer { isRunning = false }
+        failure = nil
         FavoriteMetadataIndexService.shared.invalidateForAccountChange()
+        let cleared = await EhCookieManager.shared.signOut()
         AppSettings.shared.gallerySite = .eHentai
         AppSettings.shared.isLogin = false
         AppSettings.shared.displayName = nil
         AppSettings.shared.userId = nil
         AppSettings.shared.avatar = nil
-        isSignedIn = false
-    }
-}
-
-@MainActor
-enum WebKitAuthCleaner {
-    static func clearEhSiteData() {
-        let store = WKWebsiteDataStore.default()
-        store.httpCookieStore.getAllCookies { cookies in
-            for cookie in cookies {
-                let domain = cookie.domain.lowercased()
-                if domain.contains("e-hentai.org") || domain.contains("exhentai.org") {
-                    store.httpCookieStore.delete(cookie)
-                }
-            }
+        GalleryCache.shared.clearAll()
+        NotificationCenter.default.post(name: Self.didSignOut, object: nil)
+        await clearWebKitData()
+        if !cleared {
+            failure = AppLocalization.localized("钥匙串凭据未清除，请重试注销")
         }
-        let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
-        store.fetchDataRecords(ofTypes: dataTypes) { records in
-            let matching = records.filter { record in
-                let name = record.displayName.lowercased()
-                return name.contains("e-hentai.org") || name.contains("exhentai.org")
-            }
-            guard !matching.isEmpty else { return }
-            store.removeData(ofTypes: dataTypes, for: matching) {}
+    }
+
+    private func clearWebKitData() async {
+        let store = WKWebsiteDataStore.default()
+        let cookies = await store.httpCookieStore.allCookies()
+        for cookie in cookies where EhCookieManager.isSiteDomain(cookie.domain) {
+            await store.httpCookieStore.deleteCookie(cookie)
+        }
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let records = await store.dataRecords(ofTypes: types)
+        let matching = records.filter { EhCookieManager.isSiteDomain($0.displayName) }
+        if !matching.isEmpty {
+            await store.removeData(ofTypes: types, for: matching)
         }
     }
 }

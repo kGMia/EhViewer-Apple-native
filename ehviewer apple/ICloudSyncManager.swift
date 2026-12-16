@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import CryptoKit
 import Observation
 import EhDatabase
 import EhSettings
@@ -33,6 +34,7 @@ nonisolated enum ICloudSyncError: LocalizedError {
     case downloadingRemoteSnapshot
     case corruptedRemoteSnapshot(String)
     case unsupportedSchemaVersion(Int)
+    case snapshotChanged
     case degradedDatabase
 
     var errorDescription: String? {
@@ -43,8 +45,10 @@ nonisolated enum ICloudSyncError: LocalizedError {
             return AppLocalization.format("云端同步快照解析失败，已中止覆盖写入以保护云端数据：%@", detail)
         case .unsupportedSchemaVersion(let version):
             return AppLocalization.format("云端同步快照版本（v%lld）高于当前客户端，请更新应用后再同步", version)
+        case .snapshotChanged:
+            return AppLocalization.localized("同步期间云端文件已更改，已保留新版本，请重新同步")
         case .degradedDatabase:
-            return AppLocalization.localized("本地数据库处于降级模式，已暂停 iCloud 同步以保护云端数据")
+            return AppLocalization.localized("本地数据库需要恢复，已暂停 iCloud 同步以保护云端数据")
         }
     }
 }
@@ -541,7 +545,7 @@ final class ICloudSyncManager {
     }
 
     private func performFullSync() async {
-        guard !EhDatabase.shared.isDegraded else {
+        guard !EhDatabase.shared.isDegraded, !EhDatabase.shared.rebuiltAfterQuarantine else {
             status = .failed(ICloudSyncError.degradedDatabase.localizedDescription)
             return
         }
@@ -785,6 +789,39 @@ final class ICloudSyncManager {
         return true
     }
 
+    nonisolated static func commitSnapshot(
+        _ encodedData: Data, at snapshotURL: URL, coordinator: NSFileCoordinator,
+        snapshotDigest: SHA256.Digest?, conflictDigests: [URL: SHA256.Digest]
+    ) throws {
+        let fm = FileManager.default
+        let placeholderURL = snapshotURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(snapshotURL.lastPathComponent).icloud")
+        var writeCoordError: NSError?
+        var writeError: Error?
+        coordinator.coordinate(writingItemAt: snapshotURL, options: .forReplacing, error: &writeCoordError) { url in
+            do {
+                // 合并期间其他设备可能已写入。持有协调写权限后同时复核主文件及每份冲突。
+                let current = fm.fileExists(atPath: url.path) ? try SHA256.hash(data: Data(contentsOf: url)) : nil
+                let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: url) ?? []
+                guard current == snapshotDigest, conflicts.count == conflictDigests.count,
+                      !fm.fileExists(atPath: placeholderURL.path) else {
+                    throw ICloudSyncError.snapshotChanged
+                }
+                for version in conflicts {
+                    let digest = try SHA256.hash(data: Data(contentsOf: version.url))
+                    guard conflictDigests[version.url] == digest else { throw ICloudSyncError.snapshotChanged }
+                }
+                try Task.checkCancellation()
+                try encodedData.write(to: url, options: .atomic)
+                for version in conflicts { version.isResolved = true }
+            } catch {
+                writeError = error
+            }
+        }
+        if let writeCoordError { throw writeCoordError }
+        if let writeError { throw writeError }
+    }
+
     nonisolated static func syncSnapshotAtDirectory(
         _ directoryURL: URL,
         database db: EhDatabase = .shared,
@@ -793,7 +830,7 @@ final class ICloudSyncManager {
         refreshedBookmarkData: Data? = nil,
         allowDegradedDatabase: Bool = false
     ) async throws -> ICloudSyncOutcome {
-        if db.isDegraded && !allowDegradedDatabase {
+        if db.rebuiltAfterQuarantine || (db.isDegraded && !allowDegradedDatabase) {
             throw ICloudSyncError.degradedDatabase
         }
         let fm = FileManager.default
@@ -838,7 +875,8 @@ final class ICloudSyncManager {
         }
 
         var remoteSnapshot: ICloudSyncSnapshot?
-        var resolvedConflictURLs: Set<URL> = []
+        var snapshotDigest: SHA256.Digest?
+        var conflictDigests: [URL: SHA256.Digest] = [:]
         let coordinator = NSFileCoordinator(filePresenter: filePresenter)
         var readCoordError: NSError?
         var decodeError: Error?
@@ -851,6 +889,7 @@ final class ICloudSyncManager {
             if fm.fileExists(atPath: url.path) {
                 do {
                     let data = try Data(contentsOf: url)
+                    snapshotDigest = SHA256.hash(data: data)
                     if data.isEmpty {
                         decodeError = ICloudSyncError.corruptedRemoteSnapshot("空快照文件（0 字节）")
                     } else {
@@ -883,7 +922,7 @@ final class ICloudSyncManager {
                         } else {
                             remoteSnapshot = conflictSnapshot
                         }
-                        resolvedConflictURLs.insert(version.url)
+                        conflictDigests[version.url] = SHA256.hash(data: conflictData)
                     } catch {
                         debugLog("[ICloudSync] Failed to decode conflict version: \(error)")
                         decodeError = error
@@ -1252,26 +1291,8 @@ final class ICloudSyncManager {
         encoder.dateEncodingStrategy = .iso8601
         let encodedData = try encoder.encode(updatedSnapshot)
 
-        var writeCoordError: NSError?
-        var writeError: Error?
-        coordinator.coordinate(writingItemAt: snapshotURL, options: .forReplacing, error: &writeCoordError) { url in
-            do {
-                try encodedData.write(to: url, options: .atomic)
-                if !resolvedConflictURLs.isEmpty,
-                   let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: url) {
-                    for version in conflicts where resolvedConflictURLs.contains(version.url) {
-                        version.isResolved = true
-                    }
-                    if conflicts.allSatisfy({ $0.isResolved }) {
-                        try? NSFileVersion.removeOtherVersionsOfItem(at: url)
-                    }
-                }
-            } catch {
-                writeError = error
-            }
-        }
-        if let writeCoordError { throw writeCoordError }
-        if let writeError { throw writeError }
+        try commitSnapshot(encodedData, at: snapshotURL, coordinator: coordinator,
+                           snapshotDigest: snapshotDigest, conflictDigests: conflictDigests)
 
         return ICloudSyncOutcome(
             appliedRemoteSettingsData: appliedRemoteSettingsData,

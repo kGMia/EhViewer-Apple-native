@@ -45,6 +45,7 @@ struct FavoritesView: View {
     @State private var pageNumberInput = ""
     @State private var favoriteIndex = FavoriteMetadataIndexService.shared
     @State private var indexedFavorites: [FavoriteMetadataRecord] = []
+    @State private var displayedSession: UUID?
     @State private var indexedFavoritesTask: Task<Void, Never>?
     @AppStorage("favorites.metadataSort") private var metadataSortRaw = FavoriteMetadataSort.serverOrder.rawValue
 
@@ -647,7 +648,7 @@ struct FavoritesView: View {
 
     @ViewBuilder
     private func indexedFavoritesContent(topInset: CGFloat) -> some View {
-        if indexedFavorites.isEmpty {
+        if indexedFavorites.isEmpty || displayedSession != favoriteIndex.currentSession {
             ContentUnavailableView {
                 Label(
                     AppLocalization.localized(favoriteIndex.isSyncing ? "正在建立收藏索引" : "暂无离线收藏索引"),
@@ -657,7 +658,7 @@ struct FavoritesView: View {
                 Text(
                     favoriteIndex.isSyncing
                         ? AppLocalization.format("已同步 %lld 页", Int64(favoriteIndex.completedPages))
-                        : AppLocalization.localized("请联网后更新离线索引")
+                        : (favoriteIndex.lastError ?? AppLocalization.localized("请联网后更新离线索引"))
                 )
             } actions: {
                 if !favoriteIndex.isSyncing {
@@ -742,6 +743,11 @@ struct FavoritesView: View {
     private func loadIndexedFavorites() {
         guard selectedSlot != -2 else { return }
         indexedFavoritesTask?.cancel()
+        guard let session = favoriteIndex.currentSession else {
+            indexedFavorites = []
+            displayedSession = nil
+            return
+        }
         let site = AppSettings.shared.gallerySite.rawValue
         let slot: Int? = selectedSlot >= 0 ? selectedSlot : nil
         let query = searchText
@@ -752,10 +758,11 @@ struct FavoritesView: View {
                     site: site,
                     slot: slot,
                     query: query,
-                    sort: sort
+                    sort: sort,
+                    session: session
                 )
             }.value) ?? []
-            guard !Task.isCancelled,
+            guard !Task.isCancelled, favoriteIndex.currentSession == session,
                   site == AppSettings.shared.gallerySite.rawValue,
                   query == searchText,
                   sort == metadataSort
@@ -763,6 +770,7 @@ struct FavoritesView: View {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) {
+                displayedSession = session
                 indexedFavorites = records
                 waterfallLayoutGeneration &+= 1
             }

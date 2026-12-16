@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Darwin
 import EhModels
 import EhSettings
 
@@ -146,7 +147,8 @@ public actor SpiderDen {
         }
     }
 
-    public init(galleryInfo: GalleryInfo, downloadDir: URL? = nil) {
+    public init(galleryInfo: GalleryInfo, downloadDir: URL? = nil, mode: SpiderMode = .read) {
+        self.mode = mode
         self.gid = galleryInfo.gid
         self.downloadDir = downloadDir ?? Self.getGalleryDownloadDir(galleryInfo: galleryInfo)
     }
@@ -204,10 +206,7 @@ public actor SpiderDen {
         ) else {
             return false
         }
-        return contents.contains { url in
-            let ext = ".\(url.pathExtension.lowercased())"
-            return supportedExtensions.contains(ext)
-        }
+        return contents.contains { SpiderInfoFile.pageIndex(of: $0) != nil }
     }
 
     /// 获取下载根目录（统一解析安全作用域书签与自定义路径）
@@ -344,8 +343,12 @@ public actor SpiderDen {
                 || (!preferOriginal && containInCache(index: index, original: true))
                 || containInDownloadDir(index: index)
         case .download:
-            return containInDownloadDir(index: index)
-                || copyFromCacheToDownloadDir(index: index, preferOriginal: preferOriginal)
+            guard !Task.isCancelled else { return false }
+            if let file = Self.findImageFile(in: downloadDir, index: index),
+               !preferOriginal || Self.isOriginal(file) {
+                return true
+            }
+            return copyFromCacheToDownloadDir(index: index, preferOriginal: preferOriginal)
         }
     }
 
@@ -355,8 +358,7 @@ public actor SpiderDen {
     /// 当开启原图下载时，仅允许复用 `original_` 缓存；若只有缩放缓存则返回 false 以重新拉取原图。
     @discardableResult
     private func copyFromCacheToDownloadDir(index: Int, preferOriginal: Bool) -> Bool {
-        guard let cache = Self.readCache,
-              let dir = getDownloadDir() else { return false }
+        guard let cache = Self.readCache else { return false }
 
         let data: Data?
         if preferOriginal {
@@ -369,17 +371,15 @@ public actor SpiderDen {
         // 检测图片格式
         let ext = detectImageExtension(data: data) ?? ".jpg"
 
-        // 写入下载目录
-        let filename = Self.generateImageFilename(index: index, extension: ext)
-        let destFile = dir.appendingPathComponent(filename)
+        return writeToDownloadDir(data: data, index: index, extension: ext, original: preferOriginal)
+    }
 
-        do {
-            try data.write(to: destFile)
-            return true
-        } catch {
-            print("[SpiderDen] Failed to copy from cache: \(error)")
-            return false
-        }
+    // 标记跟随文件本身。旧页或不支持扩展属性的卷按画质未知处理。
+    private static let originalAttribute = "org.ehviewer.original"
+
+    private static func isOriginal(_ file: URL) -> Bool {
+        var value: UInt8 = 0
+        return getxattr(file.path, originalAttribute, &value, 1, 0, XATTR_NOFOLLOW) == 1 && value == 1
     }
 
     /// 检测图片格式
@@ -447,19 +447,19 @@ public actor SpiderDen {
 
     /// 写入图片数据 (对应 Android openOutputStreamPipe)
     @discardableResult
-    public func write(data: Data, index: Int, extension ext: String? = nil) -> Bool {
+    public func write(data: Data, index: Int, extension ext: String? = nil, original: Bool = false) -> Bool {
         let actualExt = fixExtension(ext ?? ".jpg")
 
         switch mode {
         case .read:
             // 优先写入下载目录（如果已下载），否则写入缓存
             if containInDownloadDir(index: index) {
-                return writeToDownloadDir(data: data, index: index, extension: actualExt)
+                return writeToDownloadDir(data: data, index: index, extension: actualExt, original: original)
             } else {
                 return writeToCache(data: data, index: index)
             }
         case .download:
-            return writeToDownloadDir(data: data, index: index, extension: actualExt)
+            return writeToDownloadDir(data: data, index: index, extension: actualExt, original: original)
         }
     }
 
@@ -467,8 +467,8 @@ public actor SpiderDen {
         Self.readCache?.set(data, forKey: cacheKey(for: index)) ?? false
     }
 
-    private func writeToDownloadDir(data: Data, index: Int, extension ext: String) -> Bool {
-        guard ensureDownloadDir() else { return false }
+    private func writeToDownloadDir(data: Data, index: Int, extension ext: String, original: Bool) -> Bool {
+        guard !Task.isCancelled, !data.isEmpty, ensureDownloadDir() else { return false }
 
         // 磁盘空间预检查: 至少需要 数据大小 + 10MB 余量
         let requiredBytes = Int64(data.count) + 10 * 1024 * 1024
@@ -481,7 +481,19 @@ public actor SpiderDen {
         let file = downloadDir.appendingPathComponent(filename)
 
         do {
-            try data.write(to: file)
+            let previous = Self.findImageFile(in: downloadDir, index: index)
+            try Task.checkCancellation()
+            try data.write(to: file, options: .atomic)
+            if original {
+                var value: UInt8 = 1
+                _ = setxattr(file.path, Self.originalAttribute, &value, 1, 0, XATTR_NOFOLLOW)
+            } else {
+                _ = removexattr(file.path, Self.originalAttribute, XATTR_NOFOLLOW)
+            }
+            // 原图和缩放图可能扩展名不同。新页成功落盘后才移除旧页。
+            if let previous, previous != file, SpiderInfoFile.pageIndex(of: previous) == index {
+                _ = unlink(previous.path)
+            }
             return true
         } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteOutOfSpaceError {
             print("[SpiderDen] ❌ 磁盘已满，无法写入页面 \(index)")

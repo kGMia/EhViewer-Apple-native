@@ -24,6 +24,9 @@ import UIKit
 
 struct SettingsView: View {
     @State private var vm = SettingsViewModel()
+    @Environment(AppState.self) private var appState: AppState?
+    @State private var standaloneLoginState = AppState()
+    @State private var signOut = AccountSignOut.shared
     @State private var iCloudSync = ICloudSyncManager.shared
     @State private var showICloudFolderPicker = false
     @State private var settingsRevision = 0
@@ -182,7 +185,13 @@ struct SettingsView: View {
                 NavigationLink("身份 Cookies") {
                     identityCookiesView
                 }
-
+            }
+            if signOut.isRunning {
+                ProgressView("正在注销…")
+            } else if vm.isLoggedIn || signOut.failure != nil {
+                if let failure = signOut.failure {
+                    Text(failure).foregroundStyle(.secondary)
+                }
                 Button("注销", role: .destructive) {
                     vm.showLogoutConfirm = true
                 }
@@ -194,11 +203,17 @@ struct SettingsView: View {
         }
         .confirmationDialog("确认注销？", isPresented: $vm.showLogoutConfirm, titleVisibility: .visible) {
             Button("注销", role: .destructive) {
-                vm.logout()
+                Task { await signOut.run() }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountSignOut.didSignOut)) { _ in
+            vm.checkLoginState()
+            vm.gallerySite = EhSite.eHentai.rawValue
+            standaloneLoginState.isSignedIn = false
         }
         .sheet(isPresented: $vm.showLogin) {
             LoginView()
+                .environment(appState ?? standaloneLoginState)
         }
     }
 
@@ -767,7 +782,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .disabled(vm.isRestoring)
+            .disabled(vm.isRestoring || vm.isCleaning)
 
             if let msg = vm.restoreResultMessage {
                 Text(msg)
@@ -788,18 +803,21 @@ struct SettingsView: View {
                     }
                 }
             }
-            .disabled(vm.isCleaning)
-            .confirmationDialog(
-                "发现 \(vm.cleanOrphanCount) 个冗余目录 (\(vm.cleanOrphanSize))，确认删除？",
-                isPresented: $vm.showCleanConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("删除", role: .destructive) {
-                    vm.confirmCleanRedundancy()
-                }
-                Button("取消", role: .cancel) {
+            .disabled(vm.isCleaning || vm.isRestoring)
+            .sheet(isPresented: $vm.showCleanConfirm, onDismiss: {
+                if !vm.cleanPreviewItems.isEmpty {
                     vm.cancelClean()
                 }
+            }) {
+                DownloadCleanupPreviewSheet(
+                    title: AppLocalization.localized("清理冗余文件"),
+                    notice: AppLocalization.localized("仅清除下载页和下载标记，将保留本地导入作品及其他文件。"),
+                    items: vm.cleanPreviewItems,
+                    totalBytes: vm.cleanOrphanTotalBytes,
+                    confirmLabel: AppLocalization.localized("确认清理"),
+                    onConfirm: { vm.confirmCleanRedundancy() },
+                    onCancel: { vm.cancelClean() }
+                )
             }
 
             if let msg = vm.cleanResultMessage {

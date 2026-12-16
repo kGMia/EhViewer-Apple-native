@@ -108,7 +108,7 @@ nonisolated enum OfflineGalleryImporter {
         spiderInfo.gid = gid
         spiderInfo.token = "offline"
         spiderInfo.pages = pageCount
-        try? SpiderInfoFile.write(spiderInfo, to: destinationDir)
+        try SpiderInfoFile.write(spiderInfo, to: destinationDir)
 
         let gallery = GalleryInfo(
             gid: gid,
@@ -153,7 +153,9 @@ nonisolated enum OfflineGalleryImporter {
             throw ImportError.noImagesFound
         }
 
-        try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+        // 只在新建的目录内写入和回滚，避免覆盖尚未恢复的离线作品。
+        try fileManager.createDirectory(at: destinationDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: false)
 
         var firstPageURL: URL?
         do {
@@ -161,9 +163,6 @@ nonisolated enum OfflineGalleryImporter {
                 let normalizedExt = normalizedExtension(sourceURL.pathExtension)
                 let targetFilename = String(format: "%08d.%@", index + 1, normalizedExt)
                 let targetURL = destinationDir.appendingPathComponent(targetFilename)
-                if fileManager.fileExists(atPath: targetURL.path) {
-                    try fileManager.removeItem(at: targetURL)
-                }
                 try fileManager.copyItem(at: sourceURL, to: targetURL)
                 if index == 0 {
                     firstPageURL = targetURL
@@ -205,7 +204,9 @@ nonisolated enum OfflineGalleryImporter {
         }
 
         let fileManager = FileManager.default
-        try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+        // 只在新建的目录内写入和回滚，避免覆盖尚未恢复的离线作品。
+        try fileManager.createDirectory(at: destinationDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: false)
 
         var firstPageURL: URL?
         do {

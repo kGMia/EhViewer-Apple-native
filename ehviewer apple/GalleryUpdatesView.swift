@@ -245,12 +245,13 @@ final class GalleryUpdateChecker {
         try Task.checkCancellation()
         guard AppSettings.shared.gallerySite == site,
               EhCookieManager.shared.memberId == identity else { throw CancellationError() }
-        let shouldIncludeCloud = includeCloud
+        let cloudSession = includeCloud ? FavoriteMetadataIndexService.shared.currentSession : nil
+        if includeCloud && cloudSession == nil { throw CancellationError() }
         let galleries = try await Task.detached(priority: .utility) {
             var values = try EhDatabase.shared.getAllDownloads().map(\.galleryInfo)
             values += try EhDatabase.shared.getAllLocalFavorites().map(\.galleryInfo)
-            if shouldIncludeCloud {
-                values += try EhDatabase.shared.fetchFavoriteMetadata(site: site.rawValue).map(\.galleryInfo)
+            if let cloudSession {
+                values += try EhDatabase.shared.fetchFavoriteMetadata(site: site.rawValue, session: cloudSession).map(\.galleryInfo)
             }
             return Self.uniqueGalleries(values)
         }.value

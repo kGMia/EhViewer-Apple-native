@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import EhModels
 import EhDatabase
 import EhSpider
@@ -27,6 +28,7 @@ public actor DownloadManager {
     private var activeTask: DownloadTask?
     private var activeExecutionTask: Task<Void, Never>?
     private var activeRunID: UUID?
+    private var currentSpeedBytesPerSecond: Int64 = 0
     private var isSuspendedForBackground = false
     private let maxConcurrent = 1  // 同一时间只下载一个画廊
     private var isRunning = false
@@ -127,6 +129,7 @@ public actor DownloadManager {
     /// 添加下载任务 (Fix A-1: 已有 failed/none 状态时自动恢复而非静默忽略)
     public func startDownload(gallery: GalleryInfo, label: String? = nil) async {
         await ensureInitialQueueLoaded()
+        guard gallery.gid > 0 else { return }
         isSuspendedForBackground = false
         // 检查是否已在队列中
         if let existingIndex = downloadQueue.firstIndex(where: { $0.gallery.gid == gallery.gid }) {
@@ -160,6 +163,7 @@ public actor DownloadManager {
         let minQueueGID = downloadQueue.map(\.gallery.gid).min() ?? 0
         let minDatabaseGID = (try? database.getAllDownloads().map(\.gid).min()) ?? 0
         let currentMin = min(minQueueGID, minDatabaseGID)
+        guard currentMin != .min else { return -Int64.random(in: 1_000_001...Int64.max) }
         return currentMin < -1_000_000 ? currentMin - 1 : -1_000_001
     }
 
@@ -221,6 +225,7 @@ public actor DownloadManager {
             activeTask = nil
             activeExecutionTask = nil
             activeRunID = nil
+            currentSpeedBytesPerSecond = 0
             isRunning = false
             execTask?.cancel()
             if let spider {
@@ -241,6 +246,7 @@ public actor DownloadManager {
         activeTask = nil
         activeExecutionTask = nil
         activeRunID = nil
+        currentSpeedBytesPerSecond = 0
         isRunning = false
 
         // 暂停队列中所有等待/下载中的任务
@@ -281,49 +287,49 @@ public actor DownloadManager {
     public func deleteDownload(gid: Int64, deleteFiles: Bool = false) async {
         await ensureInitialQueueLoaded()
         // 先获取 gallery 信息 (必须在 removeAll 之前)
-        let task = downloadQueue.first(where: { $0.gallery.gid == gid })
-        let title = task?.gallery.bestTitle
-        let pages = task?.gallery.pages ?? 0
+        guard let task = downloadQueue.first(where: { $0.gallery.gid == gid }) else { return }
+        let title = task.gallery.bestTitle
+        let pages = task.gallery.pages
+        let base = downloadDirectory
 
-        if activeTask?.gallery.gid == gid {
-            let spider = activeTask?.spider
+        do {
+            try database.deleteDownload(gid: gid)
+        } catch {
+            return
+        }
+        downloadQueue.removeAll { $0.gallery.gid == gid }
+        let wasActive = activeTask?.gallery.gid == gid
+        let spider = wasActive ? activeTask?.spider : nil
+        if wasActive {
             let execTask = activeExecutionTask
             activeTask = nil
             activeExecutionTask = nil
             activeRunID = nil
+            currentSpeedBytesPerSecond = 0
             isRunning = false
             execTask?.cancel()
-            if let spider {
-                await spider.cancelAll()
-            }
-            await listener?.onDownloadPause(gid: gid, title: title ?? "")
         }
 
-        downloadQueue.removeAll { $0.gallery.gid == gid }
-        try? database.deleteDownload(gid: gid)
-
+        // 首次挂起前完成队列与文件操作，避免误删同一 GID 新加入的任务。
         if deleteFiles {
             // 清除 SpiderDen 阅读缓存
             if pages > 0 {
                 SpiderDen.clearCache(forGid: gid, pages: pages)
             }
 
-            if let title = title, !title.isEmpty {
-                // 精确匹配: 使用实际标题
-                let dir = galleryDirectory(gid: gid, title: title)
-                try? FileManager.default.removeItem(at: dir)
-            } else {
-                // 回退: 枚举下载目录中匹配 "gid-*" 前缀的目录
-                let prefix = "\(gid)-"
-                if let contents = try? FileManager.default.contentsOfDirectory(
-                    at: downloadDirectory, includingPropertiesForKeys: nil) {
-                    for item in contents where item.lastPathComponent.hasPrefix(prefix) {
-                        try? FileManager.default.removeItem(at: item)
-                    }
-                }
+            // 阅读可以回退到无标记的旧目录，但删除必须逐个核对归属。
+            let names = Set([Self.galleryDirectoryName(gid: gid, title: title),
+                             Self.sanitizeFilename("\(gid)-\(title)")])
+            for name in names {
+                let dir = base.appendingPathComponent(name, isDirectory: true)
+                Self.removeOwnedPages(in: dir, gid: gid, token: task.gallery.token)
             }
         }
 
+        if wasActive {
+            await spider?.cancelAll()
+            await listener?.onDownloadPause(gid: gid, title: title)
+        }
         processQueue()
     }
 
@@ -357,11 +363,26 @@ public actor DownloadManager {
         }
     }
 
+    /// 获取当前实时下载速度（字节/秒），无活跃任务时返回 0
+    public func currentDownloadSpeed() -> Int64 {
+        activeTask != nil ? currentSpeedBytesPerSecond : 0
+    }
+
     /// 更新下载进度 (由 SpiderInfoUpdater 调用，同步到队列以便 UI 读取)
-    public func updateDownloadedPages(gid: Int64, count: Int) {
-        if let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) {
-            downloadQueue[index].downloadedPages = count
-        }
+    fileprivate func updateDownloadedPages(runID: UUID, gid: Int64, count: Int, speed: Int64) -> Bool {
+        guard activeRunID == runID,
+              let index = downloadQueue.firstIndex(where: { $0.gallery.gid == gid }) else { return false }
+        downloadQueue[index].downloadedPages = count
+        currentSpeedBytesPerSecond = max(0, speed)
+        return true
+    }
+
+    fileprivate func isCurrentRun(_ id: UUID) -> Bool { activeRunID == id }
+
+    fileprivate func pauseForDiskFull(runID: UUID) async -> Bool {
+        guard activeRunID == runID else { return false }
+        await pauseAllDownloads()
+        return true
     }
 
     /// 设置下载监听器
@@ -372,6 +393,11 @@ public actor DownloadManager {
     // MARK: - 后台任务支持
 
     /// 暂停当前活跃下载 (用于后台任务过期时, 保留 stateWait 以便恢复，且不立即重启队列)
+    private func expireRun(_ runID: UUID) {
+        guard activeRunID == runID else { return }
+        pauseActiveIfNeeded()
+    }
+
     public func pauseActiveIfNeeded() {
         isSuspendedForBackground = true
         guard let task = activeTask else { return }
@@ -387,6 +413,7 @@ public actor DownloadManager {
             try? database.updateDownloadState(gid: task.gallery.gid, state: Self.stateWait)
         }
         activeTask = nil
+        currentSpeedBytesPerSecond = 0
         isRunning = false
         Task { await listener?.onDownloadPause(gid: task.gallery.gid, title: task.gallery.bestTitle) }
     }
@@ -456,7 +483,7 @@ public actor DownloadManager {
         #if canImport(UIKit)
         let bgTaskId = await MainActor.run {
             UIApplication.shared.beginBackgroundTask(withName: "EhGalleryDownload") {
-                Task { await DownloadManager.shared.pauseActiveIfNeeded() }
+                Task { await self.expireRun(runID) }
             }
         }
         defer {
@@ -509,13 +536,15 @@ public actor DownloadManager {
 
         // 设置代理以便更新 .ehviewer 文件和进度通知
         let updater = SpiderInfoUpdater(
-            directory: dir,
+            manager: self, runID: runID,
             gid: gallery.gid,
             title: gallery.bestTitle,
             total: gallery.pages,
             listener: listener
         )
         await spider.setDelegate(updater)
+        guard activeRunID == runID else { return }
+        defer { withExtendedLifetime(updater) {} }
 
         // 开始下载所有页面 (现在 startDownload() 是真正的 async，会等待全部页面完成)
         await spider.startDownload()
@@ -568,6 +597,7 @@ public actor DownloadManager {
             activeTask = nil
             activeExecutionTask = nil
             activeRunID = nil
+            currentSpeedBytesPerSecond = 0
         }
         processQueue()
     }
@@ -591,20 +621,48 @@ public actor DownloadManager {
         SpiderDen.getGalleryDownloadDir(gid: gid, title: title, baseDirectory: downloadDirectory)
     }
 
-    /// 验证指定目录是否属于 EhViewer 下载目录（必须包含可解析的 `.ehviewer` 元数据文件且 gid 匹配）
-    /// 防止自定义下载目录中的用户普通文件夹被误删。
-    public nonisolated static func verifiedDownloadGalleryGID(in directory: URL) -> Int64? {
-        let markerURL = directory.appendingPathComponent(".ehviewer")
-        guard FileManager.default.fileExists(atPath: markerURL.path),
+    /// 目录与标记都必须是本地实体，不能通过符号链接跨目录操作。
+    public nonisolated static func verifiedDownloadInfo(in directory: URL) -> SpiderInfo? {
+        let marker = directory.appendingPathComponent(SpiderInfoFile.filename)
+        guard let folder = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              folder.isDirectory == true, folder.isSymbolicLink == false,
+              let file = try? marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              file.isRegularFile == true, file.isSymbolicLink == false,
               let info = SpiderInfoFile.read(from: directory),
-              info.gid != 0 else {
-            return nil
-        }
-        let dirName = directory.lastPathComponent
-        guard dirName.hasPrefix("\(info.gid)-") || dirName == "\(info.gid)" else {
-            return nil
-        }
+              info.gid != 0, info.pages > 0, !info.token.isEmpty,
+              (info.gid < 0) == (info.token == "offline"),
+              directory.lastPathComponent.hasPrefix("\(info.gid)-") || directory.lastPathComponent == String(info.gid)
+        else { return nil }
+        return info
+    }
+
+    /// 本地导入作品可能是唯一副本，永远不参与冗余清理。
+    public nonisolated static func verifiedDownloadGalleryGID(in directory: URL) -> Int64? {
+        guard let info = verifiedDownloadInfo(in: directory), info.gid > 0 else { return nil }
         return info.gid
+    }
+
+    @discardableResult
+    public nonisolated static func removeOwnedPages(in directory: URL, gid: Int64, token: String) -> Bool {
+        guard let info = verifiedDownloadInfo(in: directory), info.gid == gid, info.token == token else {
+            return false
+        }
+        let fm = FileManager.default
+        do {
+            let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [
+                .isRegularFileKey, .isSymbolicLinkKey
+            ])
+            for file in files {
+                guard let index = SpiderInfoFile.pageIndex(of: file), index < info.pages else { continue }
+                guard unlink(file.path) == 0 else { return false }
+            }
+            guard unlink(directory.appendingPathComponent(SpiderInfoFile.filename).path) == 0 else { return false }
+            // rmdir 只删除空目录，即便同时有新文件写入也不递归删除。
+            _ = rmdir(directory.path)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// 图片文件名 (对应 Android: String.format("%08d%s", index+1, ext))
@@ -688,7 +746,8 @@ extension SpiderInfo {
 // MARK: - SpiderInfoUpdater (用于下载时更新 .ehviewer 文件)
 
 actor SpiderInfoUpdater: SpiderDelegate {
-    private let directory: URL
+    private weak var manager: DownloadManager?
+    private let runID: UUID
     private let gid: Int64
     private let title: String
     private let totalPages: Int
@@ -699,8 +758,9 @@ actor SpiderInfoUpdater: SpiderDelegate {
     private var lastNotifyTime: Date = .distantPast
     private let notifyInterval: TimeInterval = 1.0 // 每秒最多通知一次
 
-    init(directory: URL, gid: Int64, title: String, total: Int, listener: DownloadListener?) {
-        self.directory = directory
+    init(manager: DownloadManager, runID: UUID, gid: Int64, title: String, total: Int, listener: DownloadListener?) {
+        self.manager = manager
+        self.runID = runID
         self.gid = gid
         self.title = title
         self.totalPages = total
@@ -711,14 +771,14 @@ actor SpiderInfoUpdater: SpiderDelegate {
     func onPageLoaded(index: Int, imageUrl: String) async {
         downloadedCount += 1
 
-        // 同步更新 DownloadManager 队列中的进度 (便于 UI 读取)
-        await DownloadManager.shared.updateDownloadedPages(gid: gid, count: downloadedCount)
-
         // 计算速度 (字节/秒，这里简化为页数/秒 * 估计大小)
         let elapsed = Date().timeIntervalSince(startTime)
         let pagesPerSecond = elapsed > 0 ? Double(downloadedCount) / elapsed : 0
         let estimatedBytesPerPage: Int64 = 500_000 // 估计每页 500KB
         let speed = Int64(pagesPerSecond * Double(estimatedBytesPerPage))
+
+        // 同步更新 DownloadManager 队列中的进度与实时速度 (便于 UI 读取)
+        guard await manager?.updateDownloadedPages(runID: runID, gid: gid, count: downloadedCount, speed: speed) == true else { return }
 
         // 节流通知
         let now = Date()
@@ -740,12 +800,13 @@ actor SpiderInfoUpdater: SpiderDelegate {
 
     func onImageLimitReached() async {
         print("[SpiderInfoUpdater] Image limit (509) reached")
+        guard await manager?.isCurrentRun(runID) == true else { return }
         await listener?.on509Error()
     }
 
     func onDiskFull() async {
         print("[SpiderInfoUpdater] ⚠️ 磁盘空间不足，暂停所有下载")
-        await DownloadManager.shared.pauseAllDownloads()
+        guard await manager?.pauseForDiskFull(runID: runID) == true else { return }
         await listener?.onDiskFull()
     }
 

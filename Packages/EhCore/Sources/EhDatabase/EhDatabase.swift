@@ -128,10 +128,13 @@ public final class EhDatabase: Sendable {
             let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             let dbPath = docsDir.appendingPathComponent("eh.sqlite").path
 
-            if let backupDir = safelyQuarantineDatabaseFiles(at: dbPath) {
+            // 锁竞争、权限及迁移错误不能触发空库重建。
+            let code = (error as? DatabaseError)?.resultCode
+            if (code == .SQLITE_CORRUPT || code == .SQLITE_NOTADB),
+               let backupDir = safelyQuarantineDatabaseFiles(at: dbPath) {
                 print("[EhDatabase] 已安全隔离原数据库至 \(backupDir.lastPathComponent)")
                 do {
-                    return try EhDatabase()
+                    return try EhDatabase(rebuiltAfterQuarantine: true)
                 } catch {
                     print("[EhDatabase] ⚠️ 重建仍失败: \(error)，使用内存数据库降级运行")
                 }
@@ -150,11 +153,13 @@ public final class EhDatabase: Sendable {
 
     /// 标记是否处于降级模式（内存数据库，重启后数据丢失）
     public let isDegraded: Bool
+    public let rebuiltAfterQuarantine: Bool
 
     private let dbQueue: QoSAlignedDatabaseAccess
 
-    init(inMemory: Bool = false, customPath: String? = nil) throws {
+    init(inMemory: Bool = false, customPath: String? = nil, rebuiltAfterQuarantine: Bool = false) throws {
         self.isDegraded = inMemory
+        self.rebuiltAfterQuarantine = rebuiltAfterQuarantine
 
         var config = Configuration()
         config.qos = .userInitiated
@@ -392,6 +397,14 @@ public final class EhDatabase: Sendable {
             try db.create(table: "syncTombstone", ifNotExists: true) { t in
                 t.primaryKey("entityKey", .text)
                 t.column("deletedAt", .double).notNull()
+            }
+        }
+
+        migrator.registerMigration("v8-favorite-index-owner") { db in
+            try db.create(table: "favoriteIndexOwner") { t in
+                t.primaryKey("id", .integer)
+                t.column("account", .text).notNull()
+                t.column("session", .text).notNull()
             }
         }
 
@@ -712,30 +725,53 @@ public final class EhDatabase: Sendable {
 
     // MARK: - 云收藏元数据索引
 
-    public func saveFavoriteMetadataPage(_ records: [FavoriteMetadataRecord]) throws {
+    /// 在一个事务中清除旧账号、绑定新账号并使旧的分页写入失效。
+    public func openFavoriteIndex(account: String) throws -> UUID {
+        try dbQueue.write { db in
+            let previous = try String.fetchOne(db, sql: "SELECT account FROM favoriteIndexOwner WHERE id = 1")
+            if previous != account {
+                _ = try FavoriteMetadataRecord.deleteAll(db)
+            }
+            let session = UUID()
+            try db.execute(sql: "INSERT OR REPLACE INTO favoriteIndexOwner (id, account, session) VALUES (1, ?, ?)",
+                           arguments: [account, session.uuidString])
+            return session
+        }
+    }
+
+    private static func checkFavoriteSession(_ session: UUID, in db: Database) throws {
+        let owner = try String.fetchOne(db, sql: "SELECT session FROM favoriteIndexOwner WHERE id = 1")
+        guard owner == session.uuidString else { throw CancellationError() }
+    }
+
+    public func saveFavoriteMetadataPage(_ records: [FavoriteMetadataRecord], session: UUID) throws {
         guard !records.isEmpty else { return }
         try dbQueue.write { db in
+            try Self.checkFavoriteSession(session, in: db)
             for record in records { try record.save(db) }
         }
     }
 
-    public func finishFavoriteMetadataSync(site: Int, syncID: String) throws {
-        _ = try dbQueue.write { db in
-            try FavoriteMetadataRecord
+    public func finishFavoriteMetadataSync(site: Int, syncID: String, session: UUID) throws {
+        try dbQueue.write { db in
+            try Self.checkFavoriteSession(session, in: db)
+            _ = try FavoriteMetadataRecord
                 .filter(Column("site") == site && Column("syncID") != syncID)
                 .deleteAll(db)
         }
     }
 
     public func clearAllFavoriteMetadata() throws {
-        _ = try dbQueue.write { db in
-            try FavoriteMetadataRecord.deleteAll(db)
+        try dbQueue.write { db in
+            _ = try FavoriteMetadataRecord.deleteAll(db)
+            try db.execute(sql: "DELETE FROM favoriteIndexOwner")
         }
     }
 
-    public func favoriteMetadataCount(site: Int) throws -> Int {
+    public func favoriteMetadataCount(site: Int, session: UUID) throws -> Int {
         try dbQueue.read { db in
-            try FavoriteMetadataRecord.filter(Column("site") == site).fetchCount(db)
+            try Self.checkFavoriteSession(session, in: db)
+            return try FavoriteMetadataRecord.filter(Column("site") == site).fetchCount(db)
         }
     }
 
@@ -743,9 +779,11 @@ public final class EhDatabase: Sendable {
         site: Int,
         slot: Int? = nil,
         query: String = "",
-        sort: FavoriteMetadataSort = .serverOrder
+        sort: FavoriteMetadataSort = .serverOrder,
+        session: UUID
     ) throws -> [FavoriteMetadataRecord] {
         try dbQueue.read { db in
+            try Self.checkFavoriteSession(session, in: db)
             var request = FavoriteMetadataRecord.filter(Column("site") == site)
             if let slot, slot >= 0 {
                 request = request.filter(Column("favoriteSlot") == slot)

@@ -349,7 +349,8 @@ struct WebViewLogin: View {
             }
         }
         let namesToSync = Set(["ipb_member_id", "ipb_pass_hash", "igneous", "sk", "star"])
-        let cookiesToSync = cookies.filter { namesToSync.contains($0.name) }
+        guard !Task.isCancelled, !AccountSignOut.shared.isRunning else { return }
+        let cookiesToSync = cookies.filter { namesToSync.contains($0.name) && EhCookieManager.isSiteDomain($0.domain) }
         guard cookiesToSync.contains(where: { $0.name == "ipb_member_id" }),
               cookiesToSync.contains(where: { $0.name == "ipb_pass_hash" }),
               !hasDetectedLogin else { return }
